@@ -1,21 +1,21 @@
 # PlayFinder
 
-## Section 1 — Project Title and Description
+## Project Title and Description
 
 PlayFinder is a Streamlit app that helps Steam players discover games from
 natural-language preferences. Gemini interprets the request, while Python
 filters and ranks candidates using data retrieved from Steam.
 
-## Section 2 — Problem Statement
+## Problem Statement
 
 Finding games by combining several preferences—such as genre, gameplay,
 player mode, review quality, and price—can take time with ordinary store
 searches. PlayFinder lets players describe those preferences together and
 returns a small, ranked set of Steam candidates when available.
 
-## Section 3 — Technology Stack
+## Technology Stack
 
-- Python 3.10 or later
+- Python 3.11 or later
 - Streamlit
 - Google Gen AI SDK (`google-genai`) and the Gemini API
 - Steam Storefront search and app-details endpoints
@@ -26,14 +26,15 @@ returns a small, ranked set of Steam candidates when available.
 - `pytest` for automated tests
 
 The project also uses Python standard-library modules for JSON, logging,
-URL parsing, decimal arithmetic, and ranking calculations. Dependencies are
-listed in `requirements.txt` without pinned versions.
+URL parsing, decimal arithmetic, and ranking calculations. Direct runtime
+and test dependencies are pinned in `requirements.txt` to the stable versions
+installed and validated in the project's `.venv`.
 
-## Section 4 — Setup Instructions
+## Setup Instructions
 
-The commands below are for Windows PowerShell. Install Git and Python 3.10 or
-later first; the Python version requirement follows from the source's `X | Y`
-type-annotation syntax.
+The commands below are for Windows PowerShell. Install Git and Python 3.11 or
+later first; the pinned Streamlit and Google Gen AI SDK versions require
+Python 3.11 or later.
 
 1. Clone the repository and enter its folder:
 
@@ -55,7 +56,7 @@ type-annotation syntax.
    python -m pip install -r requirements.txt
    ```
 
-   Confirm that `python --version` reports Python 3.10 or later. If
+   Confirm that `python --version` reports Python 3.11 or later. If
    PowerShell activation is unavailable, use the environment executable
    directly, for example:
 
@@ -124,12 +125,17 @@ If Gemini classifies the request as out of scope, PlayFinder responds:
 > PlayFinder only helps discover video games. Try asking for games based on a
 > genre, gameplay style, reference game, or constraint.
 
-## Section 6 — Known Limitations
+## Known Limitations
 
 - Searches use Steam's Singapore storefront in English and are bounded to
   three search terms and twelve app-detail candidates. Steam results may be
-  incomplete, and only verified SGD prices can establish explicit price
-  eligibility. Missing or non-SGD prices are not treated as zero.
+  incomplete. Paid-game price constraints require verified SGD prices; Steam's
+  explicit free flag is handled separately, while missing or non-SGD prices
+  are not assumed to be free.
+- Empty-result messages distinguish search, detail-retrieval, price-verification,
+  budget, and other preference-filter outcomes. Detailed Steam pipeline and
+  price diagnostics are logged at DEBUG level and are not shown in the normal
+  results interface.
 - Price parsing recognizes common bounds, ranges, target prices, and free-game
   wording. Less conventional wording still depends on Gemini extraction;
   currencies are not converted, and unsupported or ambiguous currency markers
@@ -144,7 +150,7 @@ If Gemini classifies the request as out of scope, PlayFinder responds:
   fallback is bounded, but fallback cannot resolve all account-wide quota,
   network, or service outages.
 
-## Section 7 — Future Improvements
+## Future Improvements
 
 - Explore semantic matching for gameplay and reference-game preferences,
   while keeping price and other hard eligibility decisions in Python.

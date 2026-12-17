@@ -1,6 +1,6 @@
-streamlit
-requests
-google-genai
-python-dotenv
-pydantic
-pytest
+streamlit==1.68.0
+requests==2.34.2
+google-genai==3.10.0
+python-dotenv==1.2.4
+pydantic==2.14.4
+pytest==9.2.0

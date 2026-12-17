@@ -84,6 +84,14 @@ def _integer_or_none(value: Any) -> int | None:
     return None
 
 
+def _nonnegative_integer_or_none(value: Any) -> int | None:
+    """Return a non-negative integer value."""
+    integer = _integer_or_none(value)
+    if integer is not None and integer >= 0:
+        return integer
+    return None
+
+
 def _nonnegative_count(value: Any) -> int | None:
     """Return a valid non-negative Steam review count."""
     count = _integer_or_none(value)
@@ -116,8 +124,8 @@ def _normalise_price_overview(value: Any) -> dict[str, Any] | None:
 
     return {
         "currency": _string_or_none(value.get("currency")),
-        "initial": _integer_or_none(value.get("initial")),
-        "final": _integer_or_none(value.get("final")),
+        "initial": _nonnegative_integer_or_none(value.get("initial")),
+        "final": _nonnegative_integer_or_none(value.get("final")),
         "initial_formatted": _string_or_none(value.get("initial_formatted")),
         "final_formatted": _string_or_none(value.get("final_formatted")),
         "discount_percent": _integer_or_none(value.get("discount_percent")),

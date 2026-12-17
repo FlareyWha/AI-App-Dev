@@ -26,8 +26,12 @@ class SteamSearchUnavailable(RuntimeError):
 
 
 def _build_search_terms(preferences: GamePreferences, user_input: str) -> list[str]:
-    """Build at most two concise Steam queries from extracted preferences."""
-    source = preferences.genres or preferences.gameplay_preferences
+    """Prioritize named reference games, then search extracted preferences."""
+    source = (
+        preferences.reference_games
+        + preferences.genres
+        + preferences.gameplay_preferences
+    )
     terms = []
     for value in source:
         term = value.strip()

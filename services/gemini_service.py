@@ -31,12 +31,27 @@ CANDIDATE_MODELS = (
 MAX_MODEL_ATTEMPTS = 3
 
 PREFERENCE_EXTRACTION_SYSTEM_PROMPT = """
-Extract only game preferences explicitly stated by the user. Do not infer
-preferences from game titles or fill in missing preferences. Return every
-schema field: use empty lists for unstated list preferences and null for
-unstated optional values. Preserve the user's stated budget as a number.
-Only SGD is supported. Preserve any other explicitly requested currency so
-validation can reject it; never convert currency.
+Extract the user's explicitly stated preferences and titles of games they
+name as references. Put only titles the user named in reference_games.
+Recognizable reference titles may inform likely genres and salient gameplay
+preferences, such as gameplay loop, strategy, tower defense, progression,
+difficulty, or single-player/co-op modes. Infer only characteristics that
+are strongly associated with that specific title; do not assume every
+characteristic applies to every reference game. If uncertain, omit the
+inference. For a known game, include a few distinctive high-confidence
+mechanics or loop traits when useful (for example, tower placement, upgrades,
+and waves for Bloons TD 6). Put game genres only in genres; exploration,
+difficulty, strategy, progression, and modes belong in
+gameplay_preferences. Do not treat inferred traits as verified Steam
+metadata. Explicit user preferences and exclusions always take precedence.
+
+Do not treat a reference game's price or other Steam data as known. Do not
+invent a budget: use null when the user gave none. Set
+single_player_preference only when the user explicitly states that preference.
+Return every schema field, using empty lists for unstated list preferences
+and null for unstated optional values. Preserve the user's stated budget as a
+number. Only SGD is supported. Preserve any other explicitly requested
+currency so validation can reject it; never convert currency.
 """
 
 EXPLANATION_SYSTEM_PROMPT = f"""
@@ -67,6 +82,7 @@ class GamePreferences(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    reference_games: list[str]
     genres: list[str]
     gameplay_preferences: list[str]
     excluded_features: list[str]

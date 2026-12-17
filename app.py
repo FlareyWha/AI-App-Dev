@@ -9,6 +9,7 @@ import streamlit as st
 from modules.recommendation import (
     MINIMUM_REVIEW_COUNT_FOR_RATING,
     NORMAL_REVIEW_COUNT_FOR_RATING,
+    find_preference_conflicts,
     recommend_games,
 )
 from services.gemini_service import (
@@ -263,6 +264,16 @@ def _run_recommendation(
 
     preferences, preference_model = extract_preferences(preference_input)
     preferences = GamePreferences.model_validate(preferences)
+    preference_conflicts = find_preference_conflicts(preferences)
+    if preference_conflicts:
+        return {
+            **result,
+            "source_request": preference_input,
+            "preferences": preferences,
+            "preference_model": preference_model,
+            "preference_conflicts": preference_conflicts,
+        }
+
     search_terms = _build_search_terms(preferences)
     games, search_errors, detail_errors = _fetch_candidate_games(search_terms)
 
@@ -294,6 +305,7 @@ def _run_recommendation(
         "intent_classification": intent.classification,
         "intent_model": intent_model,
         "preferences": preferences,
+        "preference_conflicts": [],
         "preference_model": preference_model,
         "search_terms": search_terms,
         "recommendations": recommendations,
@@ -384,8 +396,8 @@ def _render_results(result: Mapping[str, Any]) -> None:
     if price_unverified:
         st.subheader("Price could not be verified")
         st.caption(
-            "These candidates are not confirmed to be within your budget. "
-            "Steam returned no usable SGD price."
+            "These candidates are not confirmed to satisfy your price "
+            "constraints. Steam returned no usable SGD price."
         )
         for game in price_unverified:
             _render_game(game)
@@ -398,21 +410,50 @@ def _empty_results_message(result: Mapping[str, Any]) -> str:
     if not counts.get("discovered"):
         return "No games were discovered with usable Steam details."
 
-    if preferences.maximum_budget is not None and not counts.get("within_budget"):
+    minimum_price = preferences.minimum_price
+    maximum_price = preferences.maximum_price
+    has_price_constraints = (
+        minimum_price is not None or maximum_price is not None
+    )
+    within_price_constraints = counts.get(
+        "within_price_constraints",
+        counts.get("within_budget", 0),
+    )
+    if has_price_constraints and not within_price_constraints:
         if result["price_unverified"]:
             return (
-                "No games could be verified within your SGD budget. "
+                "No games could be verified to satisfy your SGD price "
+                "constraints. "
                 "Some candidates have unavailable or unverified prices."
+            )
+        if (
+            minimum_price is not None
+            and maximum_price is not None
+            and minimum_price == maximum_price
+        ):
+            return (
+                "No discovered games have a verified SGD price of exactly "
+                f"S${minimum_price:.2f}."
+            )
+        if minimum_price is not None and maximum_price is not None:
+            return (
+                "No discovered games have a verified SGD price between "
+                f"S${minimum_price:.2f} and S${maximum_price:.2f}."
+            )
+        if minimum_price is not None:
+            return (
+                "No discovered games have a verified SGD price at or above "
+                f"S${minimum_price:.2f}."
             )
         return (
             "No discovered games have a verified SGD price at or below "
-            f"S${preferences.maximum_budget:.2f}."
+            f"S${maximum_price:.2f}."
         )
 
     if preferences.minimum_review_quality:
         context = (
-            "within your budget"
-            if preferences.maximum_budget is not None
+            "within your price constraints"
+            if has_price_constraints
             else "among the discovered games"
         )
         if not counts.get("review_data_available"):
@@ -435,7 +476,7 @@ def _empty_results_message(result: Mapping[str, Any]) -> str:
             "normal review sample."
         )
 
-    return "No games could be verified as matching your budget and preferences."
+    return "No discovered games could be verified as matching your preferences."
 
 
 def _merge_recommendation_history(
@@ -568,6 +609,12 @@ def main() -> None:
         return
     if classification == "game_discovery":
         st.caption("Intent classification: game_discovery")
+    preference_conflicts = result.get("preference_conflicts", [])
+    if preference_conflicts:
+        st.info("Please clarify these conflicting preferences before searching:")
+        for conflict in preference_conflicts:
+            st.write(f"- {conflict}")
+        return
     _render_results(result)
 
 

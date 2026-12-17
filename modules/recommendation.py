@@ -64,42 +64,57 @@ def _string_list(value: Any, field_name: str) -> list[str]:
     return [item.strip() for item in value if item.strip()]
 
 
+def _price_decimal(value: Any, field_name: str) -> Decimal | None:
+    """Validate an optional non-negative finite price value."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError(f"{field_name} must be a non-negative number.")
+    try:
+        price = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        raise ValueError(f"{field_name} must be a non-negative number.") from None
+    if not price.is_finite() or price < 0:
+        raise ValueError(f"{field_name} must be a non-negative number.")
+    return price
+
+
 def _read_preferences(preferences: Any) -> dict[str, Any]:
     """Validate the preference values used by eligibility and ranking."""
     values = _preferences_as_mapping(preferences)
-    budget_value = values.get("maximum_budget", values.get("max_budget"))
-    budget = None
-    if budget_value is not None:
-        if isinstance(budget_value, bool):
-            raise ValueError("Maximum budget must be a non-negative number.")
-        try:
-            budget = Decimal(str(budget_value))
-        except (InvalidOperation, ValueError):
-            raise ValueError("Maximum budget must be a non-negative number.") from None
-        if not budget.is_finite() or budget < 0:
-            raise ValueError("Maximum budget must be a non-negative number.")
-        if values.get("currency") != "SGD":
-            raise ValueError("A maximum budget must use SGD.")
-
-    target_value = values.get("target_price")
-    target_price = None
-    if target_value is not None:
-        if isinstance(target_value, bool):
-            raise ValueError("Target price must be a non-negative number.")
-        try:
-            target_price = Decimal(str(target_value))
-        except (InvalidOperation, ValueError):
-            raise ValueError("Target price must be a non-negative number.") from None
-        if not target_price.is_finite() or target_price < 0:
-            raise ValueError("Target price must be a non-negative number.")
-        if budget is None or target_price > budget:
-            raise ValueError("Target price must be at or below the SGD budget.")
-        if values.get("currency") != "SGD":
-            raise ValueError("A target price must use SGD.")
+    minimum_price = _price_decimal(values.get("minimum_price"), "Minimum price")
+    maximum_value = values.get("maximum_price")
+    if maximum_value is None:
+        maximum_value = values.get("maximum_budget", values.get("max_budget"))
+    maximum_price = _price_decimal(maximum_value, "Maximum price")
+    target_price = _price_decimal(values.get("target_price"), "Target price")
+    currency = values.get("currency")
+    if any(
+        price is not None
+        for price in (minimum_price, maximum_price, target_price)
+    ) and currency != "SGD":
+        raise ValueError("Price constraints must use SGD.")
+    if (
+        minimum_price is not None
+        and maximum_price is not None
+        and minimum_price > maximum_price
+    ):
+        raise ValueError("Minimum price cannot exceed maximum price.")
+    if (
+        target_price is not None
+        and (
+            (minimum_price is not None and target_price < minimum_price)
+            or (maximum_price is not None and target_price > maximum_price)
+        )
+    ):
+        raise ValueError("Target price must be within the stated price range.")
 
     single_player = values.get("single_player_preference")
     if single_player is not None and not isinstance(single_player, bool):
         raise ValueError("Single-player preference must be true, false, or None.")
+    supports_both_modes = values.get("supports_both_player_modes", False)
+    if not isinstance(supports_both_modes, bool):
+        raise ValueError("supports_both_player_modes must be true or false.")
 
     review_quality = values.get("minimum_review_quality")
     if review_quality is not None:
@@ -134,7 +149,14 @@ def _read_preferences(preferences: Any) -> dict[str, Any]:
             values.get("excluded_features", []),
             "excluded_features",
         ),
-        "max_budget": budget,
+        "multiplayer_preferences": _string_list(
+            values.get("multiplayer_preferences", []),
+            "multiplayer_preferences",
+        ),
+        "supports_both_player_modes": supports_both_modes,
+        "minimum_price": minimum_price,
+        "maximum_price": maximum_price,
+        "max_budget": maximum_price,
         "target_price": target_price,
         "minimum_review_quality": review_quality,
         "minimum_review_count": minimum_review_count,
@@ -159,6 +181,84 @@ def _contains_phrase(text: str, phrase: str) -> bool:
     compact_text = normalized_text.replace(" ", "")
     compact_phrase = normalized_phrase.replace(" ", "")
     return len(compact_phrase) >= 5 and compact_phrase in compact_text
+
+
+def find_preference_conflicts(preferences: Any) -> list[str]:
+    """Report direct contradictions without rejecting or mutating preferences."""
+    values = _preferences_as_mapping(preferences)
+    minimum_price = _price_decimal(values.get("minimum_price"), "Minimum price")
+    maximum_value = values.get("maximum_price")
+    if maximum_value is None:
+        maximum_value = values.get("maximum_budget", values.get("max_budget"))
+    maximum_price = _price_decimal(maximum_value, "Maximum price")
+    target_price = _price_decimal(values.get("target_price"), "Target price")
+    conflicts = []
+
+    if any(
+        price is not None
+        for price in (minimum_price, maximum_price, target_price)
+    ):
+        currency = values.get("currency")
+        if currency != "SGD":
+            conflicts.append(
+                "Price constraints need an explicit SGD currency before Steam "
+                "prices can be checked."
+            )
+    if (
+        minimum_price is not None
+        and maximum_price is not None
+        and minimum_price > maximum_price
+    ):
+        conflicts.append(
+            f"Minimum price S${minimum_price:.2f} exceeds maximum price "
+            f"S${maximum_price:.2f}."
+        )
+    if target_price is not None:
+        if minimum_price is not None and target_price < minimum_price:
+            conflicts.append(
+                f"Target price S${target_price:.2f} is below the stated "
+                f"minimum S${minimum_price:.2f}."
+            )
+        if maximum_price is not None and target_price > maximum_price:
+            conflicts.append(
+                f"Target price S${target_price:.2f} exceeds the stated "
+                f"maximum S${maximum_price:.2f}."
+            )
+
+    single_player = values.get("single_player_preference")
+    multiplayer_preferences = _string_list(
+        values.get("multiplayer_preferences", []),
+        "multiplayer_preferences",
+    )
+    if (
+        single_player is True
+        and multiplayer_preferences
+        and values.get("supports_both_player_modes") is not True
+    ):
+        conflicts.append(
+            "Single-player and multiplayer are both requested. Clarify whether "
+            "you want a game supporting both modes or only one mode."
+        )
+
+    positive_preferences = (
+        _string_list(values.get("genres", []), "genres")
+        + _string_list(
+            values.get("gameplay_preferences", []),
+            "gameplay_preferences",
+        )
+        + multiplayer_preferences
+    )
+    excluded = _string_list(
+        values.get("excluded_features", []),
+        "excluded_features",
+    )
+    positive_normalized = {_normalise_text(value) for value in positive_preferences}
+    for feature in excluded:
+        if _normalise_text(feature) in positive_normalized:
+            conflicts.append(
+                f"'{feature}' is both requested and excluded."
+            )
+    return conflicts
 
 
 def _metadata_strings(game: Mapping[str, Any]) -> tuple[list[str], list[str]]:
@@ -198,19 +298,24 @@ def _has_explicit_free_price(game: Mapping[str, Any]) -> bool:
     return game.get("is_free") is True and game.get("price_overview") is None
 
 
-def _is_within_budget(game: Mapping[str, Any], budget: Decimal | None) -> bool:
-    """Check only explicit free status or a verified SGD final price."""
-    if budget is None:
+def _is_within_price_constraints(
+    game: Mapping[str, Any],
+    minimum_price: Decimal | None,
+    maximum_price: Decimal | None,
+) -> bool:
+    """Check inclusive SGD price bounds using only verified Steam prices."""
+    if minimum_price is None and maximum_price is None:
         return True
     price = _explicit_sgd_price(game)
     if price is None:
-        return _has_explicit_free_price(game)
-    return Decimal(price) <= budget * 100
-
-
-def _price_is_unverified(game: Mapping[str, Any]) -> bool:
-    """Identify prices that cannot establish an SGD budget comparison."""
-    return _explicit_sgd_price(game) is None and not _has_explicit_free_price(game)
+        if not _has_explicit_free_price(game):
+            return False
+        price = 0
+    amount = Decimal(price) / 100
+    return (
+        (minimum_price is None or amount >= minimum_price)
+        and (maximum_price is None or amount <= maximum_price)
+    )
 
 
 def _exclusion_matches(
@@ -296,6 +401,18 @@ def _rank_game(
     multiplayer_categories = any(
         _contains_phrase(category, "multi-player") for category in categories
     )
+    multiplayer_preferences = preferences["multiplayer_preferences"]
+    matched_multiplayer_preferences = [
+        requested_mode
+        for requested_mode in multiplayer_preferences
+        if any(
+            _contains_phrase(category, requested_mode)
+            for category in categories
+        )
+    ]
+    for requested_mode in matched_multiplayer_preferences:
+        reasons.append(f"Steam categories confirm: {requested_mode}")
+
     if single_player_preference is not None:
         if single_player_preference and single_player_categories:
             reasons.append("Steam categories list single-player")
@@ -304,6 +421,11 @@ def _rank_game(
 
     result = dict(game)
     result["match_reasons"] = reasons
+    result["multiplayer_match"] = (
+        "confirmed"
+        if matched_multiplayer_preferences
+        else "unknown" if multiplayer_preferences else "not_requested"
+    )
     if single_player_preference and not single_player_categories:
         result["single_player_match"] = "unknown"
     elif single_player_preference:
@@ -338,7 +460,8 @@ def _rank_game(
             price_sgd = None
         if price_sgd is not None:
             scale = max(
-                preferences["max_budget"] or Decimal(0),
+                preferences["minimum_price"] or Decimal(0),
+                preferences["maximum_price"] or Decimal(0),
                 target_price,
                 Decimal(1),
             )
@@ -570,16 +693,22 @@ def _candidate_counts(
     preferences: Mapping[str, Any],
     games: list[dict[str, Any]],
 ) -> dict[str, int]:
-    """Count budget and review stages independently of recommendation ranking."""
-    budget = preferences["max_budget"]
-    within_budget = [
+    """Count price-constraint and review stages independently of ranking."""
+    minimum_price = preferences["minimum_price"]
+    maximum_price = preferences["maximum_price"]
+    within_price_constraints = [
         game
         for game in games
-        if isinstance(game, Mapping) and _is_within_budget(game, budget)
+        if isinstance(game, Mapping)
+        and _is_within_price_constraints(
+            game,
+            minimum_price,
+            maximum_price,
+        )
     ]
     review_summaries = [
         game
-        for game in within_budget
+        for game in within_price_constraints
         if isinstance(game.get("steam_reviews"), Mapping)
     ]
     evidence = [(game, _review_evidence(game)) for game in review_summaries]
@@ -612,7 +741,8 @@ def _candidate_counts(
     ]
     return {
         "discovered": len(games),
-        "within_budget": len(within_budget),
+        "within_budget": len(within_price_constraints),
+        "within_price_constraints": len(within_price_constraints),
         "review_summaries": len(review_summaries),
         "review_data_available": len(review_data_available),
         "review_count_eligible": len(review_count_eligible),
@@ -644,11 +774,11 @@ def recommend_games(
     *,
     previously_recommended_app_ids: set[int] | None = None,
 ) -> dict[str, Any]:
-    """Filter and rank games, separating unknown-price candidates when budgeted.
+    """Filter and rank games, separating prices that cannot prove eligibility.
 
-    With a budget, unknown/non-SGD prices are returned separately rather than
-    being presented as verified-under-budget recommendations. Explicit Steam
-    free status qualifies as zero-cost; a merely missing price never does.
+    When minimum or maximum prices are stated, unknown/non-SGD prices are
+    returned separately rather than presented as eligible. Explicit Steam
+    free status is zero-cost; a merely missing price never is.
     """
     normalized_preferences = _read_preferences(preferences)
     if not isinstance(games, list):
@@ -666,7 +796,11 @@ def recommend_games(
         for app_id in previously_recommended_app_ids or set()
         if isinstance(app_id, int) and not isinstance(app_id, bool) and app_id > 0
     }
-    budget = normalized_preferences["max_budget"]
+    minimum_price = normalized_preferences["minimum_price"]
+    maximum_price = normalized_preferences["maximum_price"]
+    has_price_constraints = (
+        minimum_price is not None or maximum_price is not None
+    )
     minimum_review_quality = normalized_preferences["minimum_review_quality"]
     minimum_review_count = normalized_preferences["minimum_review_count"]
     requires_review_quality = minimum_review_quality is not None
@@ -706,24 +840,39 @@ def recommend_games(
         has_multiplayer = any(
             _contains_phrase(category, "multi-player") for category in categories
         )
-        if (
-            normalized_preferences["single_player_preference"] is True
-            and has_multiplayer
-            and not has_single_player
-        ):
-            reasons.append(
-                "Steam categories confirm this game is multi-player only"
-            )
-        elif (
-            normalized_preferences["single_player_preference"] is False
-            and has_single_player
-            and not has_multiplayer
-        ):
-            reasons.append(
-                "Steam categories confirm this game is single-player only"
-            )
+        if normalized_preferences["supports_both_player_modes"]:
+            if has_single_player != has_multiplayer:
+                reasons.append(
+                    "Steam categories confirm this game lacks one requested "
+                    "player mode"
+                )
+        else:
+            if (
+                normalized_preferences["single_player_preference"] is True
+                and has_multiplayer
+                and not has_single_player
+            ):
+                reasons.append(
+                    "Steam categories confirm this game is multi-player only"
+                )
+            elif (
+                normalized_preferences["single_player_preference"] is False
+                and has_single_player
+                and not has_multiplayer
+            ):
+                reasons.append(
+                    "Steam categories confirm this game is single-player only"
+                )
+            if (
+                normalized_preferences["multiplayer_preferences"]
+                and has_single_player
+                and not has_multiplayer
+            ):
+                reasons.append(
+                    "Steam categories confirm this game is single-player only"
+                )
 
-        if budget is not None and not reasons:
+        if has_price_constraints and not reasons:
             price = _explicit_sgd_price(game)
             is_free = _has_explicit_free_price(game)
             if price is None and not is_free:
@@ -733,8 +882,11 @@ def recommend_games(
                 price_unverified.append(ranked_game)
                 continue
             final_minor_units = 0 if is_free else price
-            if Decimal(final_minor_units) > budget * 100:
-                reasons.append("Verified SGD price exceeds maximum budget")
+            final_price = Decimal(final_minor_units) / 100
+            if minimum_price is not None and final_price < minimum_price:
+                reasons.append("Verified SGD price is below minimum price")
+            if maximum_price is not None and final_price > maximum_price:
+                reasons.append("Verified SGD price exceeds maximum price")
 
         if not reasons and (
             requires_review_quality or minimum_review_count is not None
@@ -773,7 +925,7 @@ def recommend_games(
         ranked_game = _rank_game(game, normalized_preferences)
         ranked_game["budget_match"] = (
             "verified"
-            if budget is not None
+            if has_price_constraints
             else "not_requested"
         )
         recommendations.append(ranked_game)

@@ -1,10 +1,13 @@
 """Deterministic Steam game eligibility checks and explainable ranking."""
 
+import logging
 import re
 from collections.abc import Mapping
 from decimal import Decimal, InvalidOperation
-from math import log, sqrt
+from math import sqrt
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 MINIMUM_REVIEW_COUNT_FOR_RATING = 20
 NORMAL_REVIEW_COUNT_FOR_RATING = 100
@@ -295,7 +298,110 @@ def _explicit_sgd_price(game: Mapping[str, Any]) -> int | None:
 
 def _has_explicit_free_price(game: Mapping[str, Any]) -> bool:
     """Recognize only Steam's explicit free flag when no price overview exists."""
-    return game.get("is_free") is True and game.get("price_overview") is None
+    return (
+        game.get("is_free") is True
+        and game.get("price_overview") is None
+        and game.get("price_diagnostic") in {None, "explicit_free"}
+    )
+
+
+def _price_diagnostic_for_candidate(game: Mapping[str, Any]) -> str:
+    """Classify normalized price data without treating unknown values as free."""
+    if _explicit_sgd_price(game) is not None:
+        return "verified_sgd"
+    if _has_explicit_free_price(game):
+        return "explicit_free"
+
+    diagnostic = game.get("price_diagnostic")
+    if isinstance(diagnostic, str) and diagnostic in {
+        "missing_price",
+        "missing_final",
+        "missing_currency",
+        "unexpected_currency",
+        "malformed_price_overview",
+        "malformed_final",
+        "malformed_currency",
+    }:
+        return diagnostic
+
+    price = game.get("price_overview")
+    if price is None:
+        return "missing_price"
+    if not isinstance(price, Mapping):
+        return "malformed_price_overview"
+    if "final" not in price or price.get("final") is None:
+        return "missing_final"
+    final_price = price.get("final")
+    if (
+        isinstance(final_price, bool)
+        or not isinstance(final_price, int)
+        or final_price < 0
+    ):
+        return "malformed_final"
+    currency = price.get("currency")
+    if not isinstance(currency, str) or not currency.strip():
+        return "missing_currency"
+    if currency.upper() != "SGD":
+        return "unexpected_currency"
+    return "verification_flag_mismatch"
+
+
+def _log_candidate_outcome(
+    game: Mapping[str, Any],
+    outcome: str,
+    reasons: list[str] | None = None,
+) -> None:
+    """Write bounded, sanitized price diagnostics without titles or user text."""
+    price = game.get("price_overview")
+    has_price = (
+        game.get("price_overview_present") is True
+        or isinstance(price, Mapping)
+    )
+    final_price = price.get("final") if isinstance(price, Mapping) else None
+    if isinstance(final_price, bool):
+        final_price = "<bool>"
+    elif final_price is not None and not isinstance(final_price, int):
+        final_price = f"<{type(final_price).__name__}>"
+    formatted = price.get("final_formatted") if isinstance(price, Mapping) else None
+    if isinstance(formatted, str):
+        formatted = " ".join(formatted.split())[:80]
+    else:
+        formatted = None
+    currency = price.get("currency") if isinstance(price, Mapping) else None
+    if isinstance(currency, str):
+        currency = " ".join(currency.split())[:16]
+    else:
+        currency = None
+
+    reason_codes = []
+    for reason in reasons or []:
+        normalized = reason.casefold()
+        if "exceeds maximum price" in normalized:
+            reason_codes.append("over_budget")
+        elif "below minimum price" in normalized:
+            reason_codes.append("below_minimum")
+        elif "review" in normalized:
+            reason_codes.append("review_filter")
+        elif "excluded" in normalized:
+            reason_codes.append("excluded_feature")
+        elif "player" in normalized:
+            reason_codes.append("player_mode_filter")
+        else:
+            reason_codes.append("other_hard_filter")
+
+    logger.debug(
+        "Recommendation candidate app_id=%s product_type=game "
+        "price_overview_present=%s currency=%s final_minor=%s "
+        "formatted_final=%s verification=%s outcome=%s rejection_reason=%s",
+        game.get("steam_appid"),
+        has_price,
+        currency,
+        final_price,
+        formatted,
+        _price_diagnostic_for_candidate(game),
+        outcome,
+        ",".join(reason_codes) or "none",
+    )
 
 
 def _is_within_price_constraints(
@@ -696,15 +802,27 @@ def _candidate_counts(
     """Count price-constraint and review stages independently of ranking."""
     minimum_price = preferences["minimum_price"]
     maximum_price = preferences["maximum_price"]
-    within_price_constraints = [
+    candidate_games = [
         game
         for game in games
         if isinstance(game, Mapping)
-        and _is_within_price_constraints(
+    ]
+    price_diagnostics = [
+        _price_diagnostic_for_candidate(game)
+        for game in candidate_games
+    ]
+    within_price_constraints = [
+        game
+        for game in candidate_games
+        if _is_within_price_constraints(
             game,
             minimum_price,
             maximum_price,
         )
+    ]
+    verified_prices = [
+        _explicit_sgd_price(game)
+        for game in candidate_games
     ]
     review_summaries = [
         game
@@ -739,8 +857,42 @@ def _candidate_counts(
         for game, item in review_count_eligible
         if quality_rank is not None and item["quality_rank"] >= quality_rank
     ]
+    over_budget = sum(
+        1
+        for price in verified_prices
+        if price is not None
+        and maximum_price is not None
+        and Decimal(price) / Decimal(100) > maximum_price
+    )
+    below_minimum = sum(
+        1
+        for price in verified_prices
+        if price is not None
+        and minimum_price is not None
+        and Decimal(price) / Decimal(100) < minimum_price
+    )
     return {
         "discovered": len(games),
+        "price_overviews": sum(
+            1
+            for game in candidate_games
+            if game.get("price_overview_present") is True
+            or isinstance(game.get("price_overview"), Mapping)
+        ),
+        "verified_sgd_prices": price_diagnostics.count("verified_sgd"),
+        "missing_prices": sum(
+            diagnostic in {"missing_price", "missing_final"}
+            for diagnostic in price_diagnostics
+        ),
+        "missing_price_currencies": price_diagnostics.count("missing_currency"),
+        "unexpected_currencies": price_diagnostics.count("unexpected_currency"),
+        "malformed_price_data": sum(
+            diagnostic.startswith("malformed_")
+            for diagnostic in price_diagnostics
+        ),
+        "explicit_free_prices": price_diagnostics.count("explicit_free"),
+        "verified_price_over_budget": over_budget,
+        "verified_price_below_minimum": below_minimum,
         "within_budget": len(within_price_constraints),
         "within_price_constraints": len(within_price_constraints),
         "review_summaries": len(review_summaries),
@@ -880,6 +1032,7 @@ def recommend_games(
                 ranked_game["price_status"] = "unverified"
                 ranked_game["budget_match"] = "unknown"
                 price_unverified.append(ranked_game)
+                _log_candidate_outcome(game, "price_unverified")
                 continue
             final_minor_units = 0 if is_free else price
             final_price = Decimal(final_minor_units) / 100
@@ -920,6 +1073,7 @@ def recommend_games(
 
         if reasons:
             excluded.append({"game": dict(game), "reasons": reasons})
+            _log_candidate_outcome(game, "excluded", reasons)
             continue
 
         ranked_game = _rank_game(game, normalized_preferences)
@@ -929,7 +1083,13 @@ def recommend_games(
             else "not_requested"
         )
         recommendations.append(ranked_game)
+        _log_candidate_outcome(game, "eligible")
 
+    candidate_counts["eligible_after_filters"] = len(recommendations)
+    logger.debug(
+        "Recommendation pipeline counts: %s",
+        candidate_counts,
+    )
     ranked_recommendations = _sort_ranked(
         recommendations,
         previously_recommended_app_ids=previous_ids,

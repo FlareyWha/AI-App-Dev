@@ -2,9 +2,11 @@
 
 import json
 import logging
+import math
 import os
 import re
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
 
@@ -32,8 +34,14 @@ CANDIDATE_MODELS = (
     "gemini-3.8-flash",
 )
 MAX_MODEL_ATTEMPTS = 3
-_CURRENCY_TOKEN = r"(?:SGD|S\$|USD|US\$|EUR|GBP|[$€£])"
-_AMOUNT_TOKEN = r"\d+(?:\.\d{1,2})?"
+_CURRENCY_TOKEN = (
+    r"(?:SGD|S\$|USD|US\$|EUR|GBP|"
+    r"dollars?|(?!(?:and|to|of|is)\b)[A-Z]{3}|[$€£])"
+)
+_AMOUNT_TOKEN = (
+    r"(?<![\d,.])(?:\d{1,3}(?:,\d{3})+|\d+)"
+    r"(?:\.\d{1,2})?(?!\w|,\d|\.\d)"
+)
 _PRICE_RANGE_PATTERN = re.compile(
     rf"\b(?:between|from)\s*"
     rf"(?P<currency_1>{_CURRENCY_TOKEN})?\s*(?P<amount_1>{_AMOUNT_TOKEN})"
@@ -44,19 +52,110 @@ _PRICE_RANGE_PATTERN = re.compile(
 )
 _PRICE_CONSTRAINT_PATTERN = re.compile(
     rf"\b(?P<relation>no more than|more than|less than|at least|at most|"
-    rf"up to|above|over|below|under|minimum(?:\s+price)?|"
+    rf"up to|above|over|below|under|price cap|budget cap|upper limit|"
+    rf"price limit|budget limit|cap|limit|minimum(?:\s+price)?|"
     rf"maximum(?:\s+price)?|min(?:imum)?|max(?:imum)?|around|about|"
     rf"approximately|roughly|exactly|precisely|budget|price|cost)\b"
-    rf"\s*(?:(?:price|budget|cost|of|is)\s*)?[\s:=]*"
+    rf"\s*(?:(?:price|budget|cost|of|is|to|at)\s*)?[\s:=]*"
     rf"(?P<currency_before>{_CURRENCY_TOKEN})?\s*"
     rf"(?P<amount>{_AMOUNT_TOKEN})\s*"
     rf"(?P<currency_after>{_CURRENCY_TOKEN})?",
     re.IGNORECASE,
 )
 _PRICE_CONTEXT_PATTERN = re.compile(
-    r"\b(?:price|budget|cost|spend|sgd|dollars?)\b|s\$|[$€£]",
+    r"\b(?:price|priced|pricey|budget|cost|spend|sgd|usd|eur|gbp|dollars?)\b|"
+    r"s\$|us\$|[$€£]",
     re.IGNORECASE,
 )
+_PRICE_RELATION_CONTEXT_PATTERN = re.compile(
+    r"\b(?:between|from|above|over|more than|at least|below|under|less than|"
+    r"at most|up to|no more than|price cap|budget cap|cap|limit|minimum|"
+    r"maximum|around|about|approximately|"
+    r"roughly|exactly|precisely)\b",
+    re.IGNORECASE,
+)
+_RAW_AMOUNT_PATTERN = re.compile(r"(?<![\w])\d+(?:[,.]\d+)*(?![\w])")
+_VALID_AMOUNT_PATTERN = re.compile(
+    r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?"
+)
+_FREE_GAME_PATTERN = re.compile(
+    r"\bfree[\s-]+to[\s-]+play\b|\bfree\s+games?\b|"
+    r"\bgames?\s+(?:that\s+are\s+)?free\b",
+    re.IGNORECASE,
+)
+_CLEAR_ALL_PRICE_PATTERN = re.compile(
+    r"\b(?:no|without)\s+(?:any\s+)?(?:price|budget|cost)"
+    r"(?:\s+(?:limit|constraint|restriction))?(?!\s+cap\b)\b|"
+    r"\b(?:remove|drop|ignore|forget|clear|waive)\s+"
+    r"(?:(?:my|the|any|previous)\s+)?(?:price|budget|cost)"
+    r"(?:\s+(?:limit|constraint|restriction))?(?!\s+cap\b)\b|"
+    r"\b(?:price|budget|cost)(?:\s+(?:limit|cap|constraint|restriction))?"
+    r"\s+(?:does not|doesn't|is not|isn't)\s+matter\b",
+    re.IGNORECASE,
+)
+_CLEAR_MAX_PRICE_PATTERN = re.compile(
+    r"\b(?:remove|drop|ignore|forget|clear|lift)\s+"
+    r"(?:(?:my|the|any|previous)\s+)?"
+    r"(?:maximum(?:\s+price)?|budget\s+cap|price\s+cap|upper\s+limit|cap)\b|"
+    r"\b(?:no|without)\s+(?:the\s+)?(?:price|budget)\s+cap\b|"
+    r"\b(?:no longer|do not|don't)\s+(?:want|need|have)\s+"
+    r"(?:a\s+)?(?:maximum|budget\s+cap|price\s+cap|cap)\b",
+    re.IGNORECASE,
+)
+_CLEAR_MIN_PRICE_PATTERN = re.compile(
+    r"\b(?:remove|drop|ignore|forget|clear|lift)\s+"
+    r"(?:(?:my|the|any|previous)\s+)?"
+    r"(?:minimum(?:\s+price)?|lower\s+limit)\b",
+    re.IGNORECASE,
+)
+PRICE_CONSTRAINT_FIELDS = (
+    "minimum_price",
+    "maximum_price",
+    "target_price",
+    "currency",
+)
+_MAXIMUM_PRICE_RELATIONS = {
+    "below",
+    "under",
+    "less than",
+    "at most",
+    "up to",
+    "no more than",
+    "maximum",
+    "maximum price",
+    "max",
+    "max price",
+    "price cap",
+    "budget cap",
+    "upper limit",
+    "price limit",
+    "budget limit",
+    "cap",
+    "limit",
+}
+_MINIMUM_PRICE_RELATIONS = {
+    "above",
+    "over",
+    "more than",
+    "at least",
+    "minimum",
+    "minimum price",
+    "min",
+    "min price",
+}
+_TARGET_PRICE_RELATIONS = {
+    "around",
+    "about",
+    "approximately",
+    "roughly",
+}
+_EQUALITY_PRICE_RELATIONS = {"exactly", "precisely"}
+_UNBOUNDED_PRICE_RELATIONS = {"budget", "price", "cost"}
+_PRICE_RANGE_CONTEXT_PATTERN = re.compile(
+    r"\b(?:between|from)\b",
+    re.IGNORECASE,
+)
+
 
 class GeminiServiceError(RuntimeError):
     """Raised when Gemini cannot provide a usable response."""
@@ -72,6 +171,14 @@ class IntentClassificationError(GeminiServiceError):
 
 class _EmptyModelResponse(Exception):
     """Internal marker for a model response with no usable content."""
+
+
+@dataclass(frozen=True)
+class _ParsedPriceConstraints:
+    updates: dict[str, Any]
+    has_price_intent: bool
+    replace_existing: bool = False
+    clear_fields: frozenset[str] = frozenset()
 
 
 class GamePreferences(BaseModel):
@@ -168,6 +275,33 @@ class RequestIntent(BaseModel):
                 "Only game-discovery intent may use previous request context."
             )
         return self
+
+
+class GameExplanation(BaseModel):
+    """Validated explanation tied to one selected Steam game."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    name: str = Field(min_length=1)
+    steam_appid: int = Field(gt=0, strict=True)
+    explanation: str = Field(min_length=1)
+
+    @field_validator("name", "explanation")
+    @classmethod
+    def require_nonempty_text(cls, value: str) -> str:
+        """Reject whitespace-only response fields."""
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("Explanation fields must not be empty.")
+        return normalized
+
+
+class RecommendationExplanations(BaseModel):
+    """Structured model output for explaining selected games."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    explanations: list[GameExplanation] = Field(min_length=1)
 
 
 def create_client() -> genai.Client:
@@ -458,111 +592,191 @@ def _currency_code(*tokens: str | None) -> str | None:
 def _as_price(value: str) -> float:
     """Convert a matched decimal price into the preference schema's number."""
     try:
-        price = Decimal(value)
+        price = Decimal(value.replace(",", ""))
     except InvalidOperation as error:
         raise ValueError("Invalid price in request.") from error
     if not price.is_finite() or price < 0:
         raise ValueError("Price must be a non-negative finite number.")
-    return float(price)
+    converted = float(price)
+    if not math.isfinite(converted):
+        raise PreferenceExtractionError(
+            "Price must be a non-negative finite number."
+        )
+    return converted
 
 
-def _explicit_price_constraints(user_input: str) -> dict[str, Any]:
-    """Parse explicit price direction locally so minimums never become caps."""
-    range_match = _PRICE_RANGE_PATTERN.search(user_input)
-    if range_match:
-        currencies = {
-            _currency_code(currency)
+def _validate_price_number_format(user_input: str) -> None:
+    """Reject malformed grouped or decimal amounts near explicit price wording."""
+    range_second_amounts = {
+        match.start("amount_2")
+        for match in _PRICE_RANGE_PATTERN.finditer(user_input)
+    }
+    for match in _RAW_AMOUNT_PATTERN.finditer(user_input):
+        amount = match.group()
+        context = user_input[max(0, match.start() - 32):match.end() + 32]
+        if not (
+            _PRICE_CONTEXT_PATTERN.search(context)
+            or _PRICE_RELATION_CONTEXT_PATTERN.search(context)
+            or _PRICE_RANGE_CONTEXT_PATTERN.search(context)
+        ):
+            continue
+        if (
+            match.start() not in range_second_amounts
+            and re.search(r"-\s*$", user_input[:match.start()])
+        ):
+            raise PreferenceExtractionError(
+                "Price amounts cannot be negative."
+            )
+        if "," not in amount and "." not in amount:
+            continue
+        if not _VALID_AMOUNT_PATTERN.fullmatch(amount):
+            raise PreferenceExtractionError(
+                "Price amounts must use valid thousands separators and "
+                "at most two decimal places."
+            )
+
+
+def _explicit_price_constraints(user_input: str) -> _ParsedPriceConstraints:
+    """Parse explicit price updates without discarding unrelated model fields."""
+    _validate_price_number_format(user_input)
+
+    clear_all = bool(_CLEAR_ALL_PRICE_PATTERN.search(user_input))
+    clear_fields: set[str] = set()
+    if not clear_all:
+        if _CLEAR_MAX_PRICE_PATTERN.search(user_input):
+            clear_fields.add("maximum_price")
+        if _CLEAR_MIN_PRICE_PATTERN.search(user_input):
+            clear_fields.add("minimum_price")
+
+    free_price = bool(_FREE_GAME_PATTERN.search(user_input))
+    minimums: list[float] = []
+    maximums: list[float] = []
+    targets: list[float] = []
+    currencies: set[str] = set()
+    has_local_constraint = False
+    has_range = False
+
+    for match in _PRICE_RANGE_PATTERN.finditer(user_input):
+        has_local_constraint = True
+        has_range = True
+        currency_tokens = (
+            match.group("currency_1"),
+            match.group("suffix_1"),
+            match.group("currency_2"),
+            match.group("suffix_2"),
+        )
+        currencies.update(
+            currency
             for currency in (
-                range_match.group("currency_1"),
-                range_match.group("suffix_1"),
-                range_match.group("currency_2"),
-                range_match.group("suffix_2"),
+                _currency_code(token)
+                for token in currency_tokens
+                if token
             )
             if currency
-        }
-        currency = (
-            next(iter(currencies))
-            if len(currencies) == 1
-            else "MIXED" if currencies else None
         )
-        first = _as_price(range_match.group("amount_1"))
-        second = _as_price(range_match.group("amount_2"))
-        return {
-            "minimum_price": first,
-            "maximum_price": second,
-            "target_price": (first + second) / 2,
-            "currency": currency or None,
-        }
+        minimums.append(_as_price(match.group("amount_1")))
+        maximums.append(_as_price(match.group("amount_2")))
 
-    matches = []
     for match in _PRICE_CONSTRAINT_PATTERN.finditer(user_input):
-        context = user_input[max(0, match.start() - 24):match.end() + 16]
+        context = user_input[max(0, match.start() - 32):match.end() + 32]
         currency = _currency_code(
             match.group("currency_before"),
             match.group("currency_after"),
         )
         if currency is None and not _PRICE_CONTEXT_PATTERN.search(context):
             continue
-        matches.append((match, currency))
 
-    if not matches:
-        return {
-            "minimum_price": None,
-            "maximum_price": None,
-            "target_price": None,
-            "currency": None,
-        }
-
-    minimums = []
-    maximums = []
-    targets = []
-    currencies = set()
-    for match, currency in matches:
+        has_local_constraint = True
         if currency:
             currencies.add(currency)
         relation = " ".join(match.group("relation").casefold().split())
         amount = _as_price(match.group("amount"))
-        if relation in {
-            "above",
-            "over",
-            "more than",
-            "at least",
-            "minimum",
-            "minimum price",
-            "min",
-            "min price",
-        }:
+        if relation in _MINIMUM_PRICE_RELATIONS:
             minimums.append(amount)
-        elif relation in {
-            "below",
-            "under",
-            "less than",
-            "at most",
-            "up to",
-            "no more than",
-            "maximum",
-            "maximum price",
-            "max",
-            "max price",
-        }:
+        elif relation in _MAXIMUM_PRICE_RELATIONS:
             maximums.append(amount)
-        elif relation in {"around", "about", "approximately", "roughly"}:
+        elif relation in _TARGET_PRICE_RELATIONS:
             targets.append(amount)
-        elif relation in {"exactly", "precisely"}:
+        elif relation in _EQUALITY_PRICE_RELATIONS:
             minimums.append(amount)
             maximums.append(amount)
-        elif relation in {"budget", "price", "cost"}:
+        elif relation in _UNBOUNDED_PRICE_RELATIONS:
             maximums.append(amount)
 
-    return {
-        "minimum_price": max(minimums) if minimums else None,
-        "maximum_price": min(maximums) if maximums else None,
-        "target_price": targets[-1] if targets else None,
-        "currency": (
+    if free_price:
+        clear_all = True
+        has_local_constraint = True
+        maximums.append(0.0)
+        currencies.add("SGD")
+
+    if len(set(targets)) > 1:
+        raise PreferenceExtractionError(
+            "Multiple different target prices were stated. Please clarify "
+            "which target price you prefer."
+        )
+
+    updates: dict[str, Any] = {}
+    if minimums:
+        updates["minimum_price"] = max(minimums)
+    if maximums:
+        updates["maximum_price"] = min(maximums)
+    if targets:
+        updates["target_price"] = targets[0]
+    elif has_range:
+        minimum = max(minimums) if minimums else None
+        maximum = min(maximums) if maximums else None
+        if minimum is not None and maximum is not None:
+            updates["target_price"] = (minimum + maximum) / 2
+    if has_local_constraint:
+        updates["currency"] = (
             next(iter(currencies))
             if len(currencies) == 1
             else "MIXED" if currencies else None
+        )
+
+    return _ParsedPriceConstraints(
+        updates=updates,
+        has_price_intent=bool(
+            has_local_constraint
+            or free_price
+            or clear_all
+            or clear_fields
+            or _PRICE_CONTEXT_PATTERN.search(user_input)
         ),
+        replace_existing=clear_all,
+        clear_fields=frozenset(clear_fields),
+    )
+
+
+def _validate_previous_price_constraints(
+    constraints: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Validate saved price state using the same schema as extracted preferences."""
+    data = {
+        "reference_games": [],
+        "genres": [],
+        "gameplay_preferences": [],
+        "excluded_features": [],
+        "minimum_review_quality": None,
+        "minimum_review_count": None,
+        "single_player_preference": None,
+    }
+    data.update(
+        {
+            field: constraints.get(field)
+            for field in PRICE_CONSTRAINT_FIELDS
+        }
+    )
+    try:
+        validated = GamePreferences.model_validate(data)
+    except ValidationError as error:
+        raise PreferenceExtractionError(
+            "Saved price preferences are invalid. Please start a new "
+            "discovery request."
+        ) from error
+    return {
+        field: getattr(validated, field)
+        for field in PRICE_CONSTRAINT_FIELDS
     }
 
 
@@ -570,10 +784,24 @@ def extract_preferences(
     user_input: str,
     *,
     client: genai.Client | None = None,
+    price_input: str | None = None,
+    previous_price_constraints: Mapping[str, Any] | None = None,
 ) -> tuple[GamePreferences, str]:
     """Extract validated preferences and return them with the successful model ID."""
     if not isinstance(user_input, str) or not user_input.strip():
         raise ValueError("Preference input must be a non-empty string.")
+    if price_input is not None and not isinstance(price_input, str):
+        raise ValueError("Price input must be a string or None.")
+    if previous_price_constraints is not None:
+        if not isinstance(previous_price_constraints, Mapping):
+            raise ValueError(
+                "Previous price constraints must be a mapping or None."
+            )
+        previous_values = _validate_previous_price_constraints(
+            previous_price_constraints
+        )
+    else:
+        previous_values = None
 
     contents = json.dumps(
         {
@@ -589,8 +817,69 @@ def extract_preferences(
         response_schema=GamePreferences,
     )
     extracted = _parse_preferences(response).model_dump()
-    extracted.update(_explicit_price_constraints(user_input))
+
+    price_text = user_input if price_input is None else price_input
+    parsed_prices = _explicit_price_constraints(price_text)
+    if previous_values is not None:
+        price_values = {
+            field: previous_values[field]
+            for field in PRICE_CONSTRAINT_FIELDS
+        }
+        if parsed_prices.replace_existing:
+            price_values = {
+                field: None
+                for field in PRICE_CONSTRAINT_FIELDS
+            }
+        else:
+            for field in parsed_prices.clear_fields:
+                price_values[field] = None
+            if (
+                parsed_prices.has_price_intent
+                and not parsed_prices.updates
+                and not parsed_prices.clear_fields
+            ):
+                for field in PRICE_CONSTRAINT_FIELDS:
+                    if (
+                        field not in parsed_prices.clear_fields
+                        and extracted[field] is not None
+                    ):
+                        price_values[field] = extracted[field]
+        price_values.update(parsed_prices.updates)
+        if (
+            not parsed_prices.replace_existing
+            and "currency" in parsed_prices.updates
+            and parsed_prices.updates["currency"] is None
+            and previous_values["currency"] is not None
+        ):
+            price_values["currency"] = previous_values["currency"]
+        extracted.update(price_values)
+    else:
+        if parsed_prices.replace_existing or not parsed_prices.has_price_intent:
+            for field in PRICE_CONSTRAINT_FIELDS:
+                extracted[field] = None
+        else:
+            for field in parsed_prices.clear_fields:
+                extracted[field] = None
+        extracted.update(parsed_prices.updates)
+
     return GamePreferences.model_validate(extracted), model_id
+
+
+def _format_game_explanation(name: str, explanation: str) -> str:
+    """Avoid adding a game label when the explanation already starts with it."""
+    starts_with_name = (
+        explanation[: len(name)].casefold() == name.casefold()
+        and (
+            len(explanation) == len(name)
+            or not (
+                explanation[len(name)].isalnum()
+                or explanation[len(name)] == "_"
+            )
+        )
+    )
+    if starts_with_name:
+        return explanation
+    return f"{name}: {explanation}"
 
 
 def explain_recommendations(
@@ -610,6 +899,21 @@ def explain_recommendations(
         not isinstance(game, dict) for game in selected_games
     ):
         raise ValueError("At least one selected game record is required.")
+    selected_by_id: dict[int, str] = {}
+    for game in selected_games:
+        app_id = game.get("steam_appid")
+        name = game.get("name")
+        if (
+            isinstance(app_id, bool)
+            or not isinstance(app_id, int)
+            or app_id <= 0
+            or not isinstance(name, str)
+            or not name.strip()
+        ):
+            raise ValueError(
+                "Selected games must include a valid Steam App ID and name."
+            )
+        selected_by_id[app_id] = name.strip()
 
     try:
         contents = json.dumps(
@@ -628,8 +932,44 @@ def explain_recommendations(
         client or create_client(),
         contents,
         system_instruction=config.PLAYFINDER_SYSTEM_PROMPT,
+        response_schema=RecommendationExplanations,
     )
-    explanation = response.text.strip()
-    if not explanation:
-        raise GeminiServiceError("Gemini returned an empty explanation.")
-    return explanation, model_id
+    parsed = getattr(response, "parsed", None)
+    if isinstance(parsed, BaseModel):
+        parsed = parsed.model_dump()
+    if parsed is None:
+        text = getattr(response, "text", None)
+        if not isinstance(text, str) or not text.strip():
+            raise GeminiServiceError("Gemini returned an empty explanation.")
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError as error:
+            raise GeminiServiceError(
+                "Gemini returned invalid structured explanation data."
+            ) from error
+    try:
+        validated_response = RecommendationExplanations.model_validate(parsed)
+    except ValidationError as error:
+        raise GeminiServiceError(
+            "Gemini returned invalid structured explanation data."
+        ) from error
+
+    rendered_explanations = []
+    explained_app_ids = set()
+    for item in validated_response.explanations:
+        selected_name = selected_by_id.get(item.steam_appid)
+        if (
+            selected_name is None
+            or selected_name.casefold() != item.name.casefold()
+            or item.steam_appid in explained_app_ids
+        ):
+            continue
+        explained_app_ids.add(item.steam_appid)
+        rendered_explanations.append(
+            _format_game_explanation(selected_name, item.explanation)
+        )
+    if not rendered_explanations:
+        raise GeminiServiceError(
+            "Gemini returned no explanations for the selected games."
+        )
+    return "\n\n".join(rendered_explanations), model_id

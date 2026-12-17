@@ -1,6 +1,7 @@
 """Small, validated client for Steam Storefront search and app details."""
 
 import json
+import logging
 from typing import Any
 
 import requests
@@ -10,6 +11,8 @@ from config import (
     STEAM_LANGUAGE,
     STEAM_REQUEST_TIMEOUT_SECONDS,
 )
+
+logger = logging.getLogger(__name__)
 
 STORE_SEARCH_URL = "https://store.steampowered.com/api/storesearch/"
 APP_DETAILS_URL = "https://store.steampowered.com/api/appdetails"
@@ -77,6 +80,13 @@ def _string_or_none(value: Any) -> str | None:
     return None
 
 
+def _diagnostic_text(value: Any, limit: int = 80) -> str | None:
+    """Keep remote text bounded and single-line when used in debug logs."""
+    if not isinstance(value, str):
+        return None
+    return " ".join(value.split())[:limit] or None
+
+
 def _integer_or_none(value: Any) -> int | None:
     """Return an integer value without treating booleans as prices or scores."""
     if isinstance(value, int) and not isinstance(value, bool):
@@ -123,13 +133,43 @@ def _normalise_price_overview(value: Any) -> dict[str, Any] | None:
         return None
 
     return {
-        "currency": _string_or_none(value.get("currency")),
+        "currency": (
+            currency.upper()
+            if (currency := _string_or_none(value.get("currency"))) is not None
+            else None
+        ),
         "initial": _nonnegative_integer_or_none(value.get("initial")),
         "final": _nonnegative_integer_or_none(value.get("final")),
         "initial_formatted": _string_or_none(value.get("initial_formatted")),
         "final_formatted": _string_or_none(value.get("final_formatted")),
         "discount_percent": _integer_or_none(value.get("discount_percent")),
     }
+
+
+def _price_diagnostic(
+    raw_price: Any,
+    price: dict[str, Any] | None,
+    is_free: bool | None,
+) -> str:
+    """Classify price metadata for safe filtering diagnostics."""
+    if raw_price is None:
+        return "explicit_free" if is_free is True else "missing_price"
+    if not isinstance(raw_price, dict):
+        return "malformed_price_overview"
+    if "final" not in raw_price or raw_price.get("final") is None:
+        return "missing_final"
+    if price is None or price["final"] is None:
+        return "malformed_final"
+    raw_currency = raw_price.get("currency")
+    if price["currency"] is None:
+        return (
+            "malformed_currency"
+            if raw_currency is not None
+            else "missing_currency"
+        )
+    if price["currency"] != "SGD":
+        return "unexpected_currency"
+    return "verified_sgd"
 
 
 def _normalise_metacritic(value: Any) -> dict[str, Any] | None:
@@ -146,26 +186,33 @@ def _normalise_metacritic(value: Any) -> dict[str, Any] | None:
 
 def _normalise_game(data: dict[str, Any], requested_app_id: int) -> dict[str, Any]:
     """Convert Steam app details into a consistent structure."""
-    price = _normalise_price_overview(data.get("price_overview"))
+    raw_price = data.get("price_overview")
+    price = _normalise_price_overview(raw_price)
     is_free_value = data.get("is_free")
     is_free = is_free_value if isinstance(is_free_value, bool) else None
-    price_verified_sgd = bool(
-        price
-        and price["currency"]
-        and price["currency"].upper() == "SGD"
-        and price["final"] is not None
+    price_diagnostic = _price_diagnostic(
+        raw_price,
+        price,
+        is_free,
     )
+    price_verified_sgd = price_diagnostic == "verified_sgd"
 
-    if is_free is True and price is None:
+    if price_diagnostic == "explicit_free":
         price_status = "free"
-    elif price is None or price["final"] is None:
+    elif price_diagnostic in {"missing_price", "missing_final"}:
         price_status = "unavailable"
     elif price_verified_sgd:
         price_status = "verified_sgd"
+    elif price_diagnostic in {
+        "malformed_price_overview",
+        "malformed_final",
+        "malformed_currency",
+    }:
+        price_status = "unavailable"
     else:
         price_status = "unverified_currency"
 
-    return {
+    game = {
         "name": _string_or_none(data.get("name")),
         "steam_appid": _positive_app_id(data.get("steam_appid")) or requested_app_id,
         "short_description": _string_or_none(data.get("short_description")),
@@ -173,11 +220,39 @@ def _normalise_game(data: dict[str, Any], requested_app_id: int) -> dict[str, An
         "categories": _normalise_names(data.get("categories")),
         "header_image": _string_or_none(data.get("header_image")),
         "price_overview": price,
+        "price_overview_present": raw_price is not None,
         "price_verified_sgd": price_verified_sgd,
         "price_status": price_status,
+        "price_diagnostic": price_diagnostic,
         "is_free": is_free,
         "metacritic": _normalise_metacritic(data.get("metacritic")),
     }
+    raw_final = raw_price.get("final") if isinstance(raw_price, dict) else None
+    if isinstance(raw_final, bool):
+        diagnostic_final = "<bool>"
+    elif isinstance(raw_final, (int, float)):
+        diagnostic_final = raw_final
+    elif isinstance(raw_final, str):
+        diagnostic_final = _diagnostic_text(raw_final, 32)
+    elif raw_final is None:
+        diagnostic_final = None
+    else:
+        diagnostic_final = f"<{type(raw_final).__name__}>"
+    product_type = data.get("type")
+    diagnostic_product_type = _diagnostic_text(product_type, 32)
+    logger.debug(
+        "Steam candidate price app_id=%s product_type=%s "
+        "price_overview_present=%s currency=%s final_minor=%s "
+        "formatted_final=%s verification=%s",
+        game["steam_appid"],
+        diagnostic_product_type,
+        game["price_overview_present"],
+        _diagnostic_text(price.get("currency"), 16) if price else None,
+        diagnostic_final,
+        _diagnostic_text(price.get("final_formatted")) if price else None,
+        price_diagnostic,
+    )
+    return game
 
 
 def search_games(search_term: str) -> list[dict[str, int | str]]:
@@ -208,8 +283,8 @@ def search_games(search_term: str) -> list[dict[str, int | str]]:
     return results
 
 
-def get_game_details(app_id: int) -> dict[str, Any] | None:
-    """Return normalized details, or None when Steam marks the app unavailable."""
+def get_game_details_with_outcome(app_id: int) -> tuple[dict[str, Any] | None, str]:
+    """Return normalized details and a bounded status for pipeline diagnostics."""
     normalized_app_id = _positive_app_id(app_id)
     if normalized_app_id is None:
         raise ValueError("App ID must be a positive integer.")
@@ -228,20 +303,47 @@ def get_game_details(app_id: int) -> dict[str, Any] | None:
 
     entry = payload.get(str(normalized_app_id))
     if entry is None:
-        return None
+        logger.debug(
+            "Steam app details app_id=%s outcome=missing_entry",
+            normalized_app_id,
+        )
+        return None, "missing_entry"
     if not isinstance(entry, dict):
         raise SteamServiceError("Steam app details returned malformed data.")
 
     success = entry.get("success")
     if success is False:
-        return None
+        logger.debug(
+            "Steam app details app_id=%s outcome=unsuccessful",
+            normalized_app_id,
+        )
+        return None, "unsuccessful"
     if success is not True:
         raise SteamServiceError("Steam app details omitted a valid success status.")
 
     data = entry.get("data")
     if not isinstance(data, dict):
         raise SteamServiceError("Steam app details returned malformed game data.")
-    return _normalise_game(data, normalized_app_id)
+    if data.get("type") != "game":
+        product_type = data.get("type")
+        logger.debug(
+            "Steam app details app_id=%s product_type=%s outcome=non_game",
+            normalized_app_id,
+            _diagnostic_text(product_type, 32),
+        )
+        return None, "non_game"
+    logger.debug(
+        "Steam app details app_id=%s product_type=game "
+        "response_success=true outcome=game",
+        normalized_app_id,
+    )
+    return _normalise_game(data, normalized_app_id), "game"
+
+
+def get_game_details(app_id: int) -> dict[str, Any] | None:
+    """Return normalized game details, or None for unavailable non-games."""
+    game, _ = get_game_details_with_outcome(app_id)
+    return game
 
 
 def get_review_summary(app_id: int) -> dict[str, Any] | None:

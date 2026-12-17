@@ -130,6 +130,10 @@ If Gemini classifies the request as out of scope, PlayFinder responds:
   three search terms and twelve app-detail candidates. Steam results may be
   incomplete, and only verified SGD prices can establish explicit price
   eligibility. Missing or non-SGD prices are not treated as zero.
+- Price parsing recognizes common bounds, ranges, target prices, and free-game
+  wording. Less conventional wording still depends on Gemini extraction;
+  currencies are not converted, and unsupported or ambiguous currency markers
+  cannot satisfy SGD price constraints.
 - Gameplay matching uses phrases in retrieved titles, descriptions, genres,
   and categories; it is not semantic similarity. Player-mode exclusions rely
   on Steam category evidence, so missing categories leave the mode unknown.

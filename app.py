@@ -1,5 +1,6 @@
 """Streamlit interface for Steam game discovery."""
 
+import logging
 from collections.abc import Mapping
 from typing import Any
 from urllib.parse import urlsplit
@@ -15,16 +16,19 @@ from modules.recommendation import (
 from services.gemini_service import (
     GamePreferences,
     GeminiServiceError,
+    PRICE_CONSTRAINT_FIELDS,
     classify_request_intent,
     explain_recommendations,
     extract_preferences,
 )
 from services.steam_service import (
     SteamServiceError,
-    get_game_details,
+    get_game_details_with_outcome,
     get_review_summary,
     search_games,
 )
+
+logger = logging.getLogger(__name__)
 
 MAX_SEARCH_TERMS = 3
 MAX_CANDIDATE_GAMES = 12
@@ -70,11 +74,13 @@ def _build_search_terms(preferences: GamePreferences) -> list[str]:
 
 def _fetch_candidate_games(
     search_terms: list[str],
-) -> tuple[list[dict[str, Any]], list[str], list[str]]:
+) -> tuple[list[dict[str, Any]], list[str], list[str], dict[str, int]]:
     """Search bounded terms and take a few distinct candidates from each."""
     search_results: dict[int, dict[str, int | str]] = {}
+    unique_search_app_ids = set()
     search_errors = []
     successful_searches = 0
+    search_results_returned = 0
 
     for term in search_terms[:MAX_SEARCH_TERMS]:
         try:
@@ -83,6 +89,16 @@ def _fetch_candidate_games(
         except SteamServiceError as error:
             search_errors.append(str(error))
             continue
+
+        search_results_returned += len(results)
+        for result in results:
+            app_id = result.get("steam_appid")
+            if (
+                isinstance(app_id, int)
+                and not isinstance(app_id, bool)
+                and app_id > 0
+            ):
+                unique_search_app_ids.add(app_id)
 
         term_candidate_count = 0
         for result in results:
@@ -107,14 +123,21 @@ def _fetch_candidate_games(
 
     games = []
     detail_errors = []
+    successful_detail_responses = 0
+    non_game_products = 0
     for app_id in list(search_results)[:MAX_CANDIDATE_GAMES]:
         try:
-            game = get_game_details(app_id)
+            game, outcome = get_game_details_with_outcome(app_id)
         except SteamServiceError:
             detail_errors.append(str(app_id))
             continue
+        if outcome in {"game", "non_game"}:
+            successful_detail_responses += 1
+        if outcome == "non_game":
+            non_game_products += 1
         if game is None:
-            detail_errors.append(str(app_id))
+            if outcome != "non_game":
+                detail_errors.append(str(app_id))
             continue
 
         verified_app_id = game.get("steam_appid")
@@ -131,7 +154,33 @@ def _fetch_candidate_games(
         else:
             detail_errors.append(str(app_id))
 
-    return games, search_errors, detail_errors
+    price_diagnostics = [game.get("price_diagnostic") for game in games]
+    diagnostic_counts = {
+        "search_results_returned": search_results_returned,
+        "unique_app_ids": len(unique_search_app_ids),
+        "candidate_app_ids_selected": len(search_results),
+        "successful_app_detail_responses": successful_detail_responses,
+        "actual_games_after_product_validation": len(games),
+        "non_game_products": non_game_products,
+        "price_overviews": sum(
+            game.get("price_overview_present") is True
+            or isinstance(game.get("price_overview"), Mapping)
+            for game in games
+        ),
+        "verified_sgd_prices": price_diagnostics.count("verified_sgd"),
+        "missing_prices": sum(
+            diagnostic in {"missing_price", "missing_final"}
+            for diagnostic in price_diagnostics
+        ),
+        "missing_price_currencies": price_diagnostics.count("missing_currency"),
+        "unexpected_currencies": price_diagnostics.count("unexpected_currency"),
+        "malformed_price_data": sum(
+            isinstance(diagnostic, str) and diagnostic.startswith("malformed_")
+            for diagnostic in price_diagnostics
+        ),
+    }
+    logger.debug("Steam retrieval diagnostic counts: %s", diagnostic_counts)
+    return games, search_errors, detail_errors, diagnostic_counts
 
 
 def _valid_header_image_url(value: Any) -> str | None:
@@ -156,13 +205,18 @@ def _valid_header_image_url(value: Any) -> str | None:
 def _price_label(game: Mapping[str, Any]) -> str:
     """Display only Steam-confirmed free status or verified SGD pricing."""
     price = game.get("price_overview")
-    if game.get("is_free") is True and price is None:
+    if (
+        game.get("is_free") is True
+        and price is None
+        and game.get("price_diagnostic") in {None, "explicit_free"}
+    ):
         return "Free (Steam reports this game as free)"
 
     if (
         game.get("price_verified_sgd") is True
         and isinstance(price, Mapping)
-        and price.get("currency") == "SGD"
+        and isinstance(price.get("currency"), str)
+        and price["currency"].upper() == "SGD"
     ):
         final_price = price.get("final")
         if (
@@ -229,6 +283,7 @@ def _run_recommendation(
     *,
     previously_recommended_app_ids: set[int] | None = None,
     previous_request: str | None = None,
+    previous_price_constraints: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Classify intent, then run discovery only for game-related requests."""
     intent, intent_model = classify_request_intent(
@@ -262,7 +317,14 @@ def _run_recommendation(
             f"Additional preferences or corrections: {user_input.strip()}"
         )
 
-    preferences, preference_model = extract_preferences(preference_input)
+    if intent.uses_previous_request:
+        preferences, preference_model = extract_preferences(
+            preference_input,
+            price_input=user_input,
+            previous_price_constraints=previous_price_constraints,
+        )
+    else:
+        preferences, preference_model = extract_preferences(preference_input)
     preferences = GamePreferences.model_validate(preferences)
     preference_conflicts = find_preference_conflicts(preferences)
     if preference_conflicts:
@@ -275,7 +337,9 @@ def _run_recommendation(
         }
 
     search_terms = _build_search_terms(preferences)
-    games, search_errors, detail_errors = _fetch_candidate_games(search_terms)
+    games, search_errors, detail_errors, retrieval_counts = _fetch_candidate_games(
+        search_terms
+    )
 
     ranked = recommend_games(
         preferences,
@@ -283,6 +347,10 @@ def _run_recommendation(
         limit=MAX_RECOMMENDATIONS,
         previously_recommended_app_ids=previously_recommended_app_ids,
     )
+    pipeline_counts = {
+        **retrieval_counts,
+        **ranked["pipeline_counts"],
+    }
     recommendations = ranked["recommendations"]
     explanation = None
     explanation_error = None
@@ -311,7 +379,7 @@ def _run_recommendation(
         "recommendations": recommendations,
         "price_unverified": ranked["price_unverified"],
         "excluded": ranked["excluded"],
-        "pipeline_counts": ranked["pipeline_counts"],
+        "pipeline_counts": pipeline_counts,
         "search_errors": search_errors,
         "detail_error_count": len(detail_errors),
         "explanation": explanation,
@@ -395,10 +463,24 @@ def _render_results(result: Mapping[str, Any]) -> None:
     price_unverified = result["price_unverified"]
     if price_unverified:
         st.subheader("Price could not be verified")
-        st.caption(
-            "These candidates are not confirmed to satisfy your price "
-            "constraints. Steam returned no usable SGD price."
-        )
+        counts = result.get("pipeline_counts", {})
+        if counts.get("unexpected_currencies"):
+            message = (
+                "Steam returned prices in a currency other than SGD for some "
+                "candidates; those prices are not used to verify your budget."
+            )
+        elif counts.get("malformed_price_data"):
+            message = (
+                "Steam returned price data that could not be validated; those "
+                "candidates are not confirmed to satisfy your budget."
+            )
+        else:
+            message = (
+                "These candidates are not confirmed to satisfy your price "
+                "constraints because Steam price data is unavailable or "
+                "incomplete."
+            )
+        st.caption(message)
         for game in price_unverified:
             _render_game(game)
 
@@ -408,6 +490,27 @@ def _empty_results_message(result: Mapping[str, Any]) -> str:
     preferences = result["preferences"]
     counts = result.get("pipeline_counts", {})
     if not counts.get("discovered"):
+        if "search_results_returned" in counts:
+            if not counts.get("search_results_returned"):
+                return "Steam search returned no game candidates."
+            if not counts.get("unique_app_ids"):
+                return (
+                    "Steam search returned results, but none contained a valid "
+                    "App ID."
+                )
+            if (
+                not counts.get("successful_app_detail_responses")
+                and result.get("detail_error_count")
+            ):
+                return (
+                    "Steam candidates were found, but their app details could "
+                    "not be retrieved."
+                )
+            if counts.get("non_game_products"):
+                return (
+                    "Steam candidates were found, but none were game products "
+                    "with usable details."
+                )
         return "No games were discovered with usable Steam details."
 
     minimum_price = preferences.minimum_price
@@ -420,6 +523,44 @@ def _empty_results_message(result: Mapping[str, Any]) -> str:
         counts.get("within_budget", 0),
     )
     if has_price_constraints and not within_price_constraints:
+        if "verified_sgd_prices" in counts:
+            if not counts.get("verified_sgd_prices"):
+                if counts.get("unexpected_currencies"):
+                    return (
+                        "Steam returned prices, but none were verified in SGD. "
+                        "Some candidates use a different currency."
+                    )
+                if counts.get("malformed_price_data"):
+                    return (
+                        "Steam returned price data that could not be validated "
+                        "as SGD prices."
+                    )
+                if counts.get("missing_prices"):
+                    return (
+                        "Steam details were retrieved, but candidate prices "
+                        "were unavailable or incomplete."
+                    )
+                if counts.get("missing_price_currencies"):
+                    return (
+                        "Steam returned price amounts without a currency that "
+                        "could be verified as SGD."
+                    )
+                if result["price_unverified"]:
+                    return (
+                        "No games could be verified to satisfy your SGD price "
+                        "constraints. Candidate prices were unavailable."
+                    )
+            if (
+                counts.get("verified_price_over_budget")
+                and maximum_price is not None
+            ):
+                message = (
+                    "Steam returned verified SGD prices, but none were at or "
+                    f"below your S${maximum_price:.2f} maximum."
+                )
+                if result["price_unverified"]:
+                    message += " Other candidates' prices could not be verified."
+                return message
         if result["price_unverified"]:
             return (
                 "No games could be verified to satisfy your SGD price "
@@ -476,6 +617,13 @@ def _empty_results_message(result: Mapping[str, Any]) -> str:
             "normal review sample."
         )
 
+    if counts.get("within_price_constraints") and not counts.get(
+        "eligible_after_filters"
+    ):
+        return (
+            "Games with verified prices inside your constraints were found, "
+            "but none passed your other preferences."
+        )
     return "No discovered games could be verified as matching your preferences."
 
 
@@ -559,10 +707,23 @@ def main() -> None:
                     )
                     if not isinstance(previous_request, str):
                         previous_request = None
+                    stored_price_constraints = st.session_state.get(
+                        "playfinder_last_price_constraints"
+                    )
+                    if stored_price_constraints is not None and not isinstance(
+                        stored_price_constraints,
+                        Mapping,
+                    ):
+                        raise GeminiServiceError(
+                            "Saved price preferences are invalid. Please start "
+                            "a new discovery request."
+                        )
+                    previous_price_constraints = stored_price_constraints
                     result = _run_recommendation(
                         user_input.strip(),
                         previously_recommended_app_ids=previous_set,
                         previous_request=previous_request,
+                        previous_price_constraints=previous_price_constraints,
                     )
                     st.session_state["playfinder_result"] = result
                     source_request = result.get("source_request")
@@ -573,6 +734,13 @@ def main() -> None:
                         st.session_state["playfinder_last_discovery_request"] = (
                             source_request
                         )
+                        preferences = result.get("preferences")
+                        if isinstance(preferences, GamePreferences):
+                            st.session_state[
+                                "playfinder_last_price_constraints"
+                            ] = preferences.model_dump(
+                                include=set(PRICE_CONSTRAINT_FIELDS)
+                            )
                     st.session_state["playfinder_recommended_app_ids"] = (
                         _merge_recommendation_history(
                             previous_app_ids,

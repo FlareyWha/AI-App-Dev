@@ -14,6 +14,7 @@ from modules.recommendation import (
 from services.gemini_service import (
     GamePreferences,
     GeminiServiceError,
+    classify_request_intent,
     explain_recommendations,
     extract_preferences,
 )
@@ -226,9 +227,41 @@ def _run_recommendation(
     user_input: str,
     *,
     previously_recommended_app_ids: set[int] | None = None,
+    previous_request: str | None = None,
 ) -> dict[str, Any]:
-    """Run preference extraction, bounded Steam retrieval, and ranking."""
-    preferences, preference_model = extract_preferences(user_input)
+    """Classify intent, then run discovery only for game-related requests."""
+    intent, intent_model = classify_request_intent(
+        user_input,
+        previous_request=previous_request,
+    )
+    result: dict[str, Any] = {
+        "query": user_input,
+        "intent_classification": intent.classification,
+        "intent_model": intent_model,
+        "recommendations": [],
+    }
+
+    if intent.classification == "out_of_scope":
+        result["intent_message"] = (
+            "PlayFinder only helps discover video games. Try asking for games "
+            "based on a genre, gameplay style, reference game, or constraint."
+        )
+        return result
+    if intent.classification == "ambiguous":
+        result["intent_message"] = (
+            "Are you looking for video game recommendations based on this? "
+            "If so, describe a game, genre, or gameplay experience you want."
+        )
+        return result
+
+    preference_input = user_input
+    if intent.uses_previous_request and previous_request:
+        preference_input = (
+            f"Previous game-discovery request: {previous_request.strip()}\n\n"
+            f"Additional preferences or corrections: {user_input.strip()}"
+        )
+
+    preferences, preference_model = extract_preferences(preference_input)
     preferences = GamePreferences.model_validate(preferences)
     search_terms = _build_search_terms(preferences)
     games, search_errors, detail_errors = _fetch_candidate_games(search_terms)
@@ -257,6 +290,9 @@ def _run_recommendation(
 
     return {
         "query": user_input,
+        "source_request": preference_input,
+        "intent_classification": intent.classification,
+        "intent_model": intent_model,
         "preferences": preferences,
         "preference_model": preference_model,
         "search_terms": search_terms,
@@ -456,10 +492,13 @@ def main() -> None:
         if not user_input.strip():
             st.session_state["playfinder_result"] = {
                 "query": user_input,
+                "intent_classification": "out_of_scope",
                 "error": "Please describe the games or gameplay you are looking for.",
             }
         else:
-            with st.spinner("Finding games and checking Steam details..."):
+            with st.spinner(
+                "Checking request intent and discovering Steam games..."
+            ):
                 try:
                     previous_app_ids = st.session_state.get(
                         "playfinder_recommended_app_ids",
@@ -474,11 +513,25 @@ def main() -> None:
                         and not isinstance(app_id, bool)
                         and app_id > 0
                     }
+                    previous_request = st.session_state.get(
+                        "playfinder_last_discovery_request"
+                    )
+                    if not isinstance(previous_request, str):
+                        previous_request = None
                     result = _run_recommendation(
                         user_input.strip(),
                         previously_recommended_app_ids=previous_set,
+                        previous_request=previous_request,
                     )
                     st.session_state["playfinder_result"] = result
+                    source_request = result.get("source_request")
+                    if (
+                        result.get("intent_classification") == "game_discovery"
+                        and isinstance(source_request, str)
+                    ):
+                        st.session_state["playfinder_last_discovery_request"] = (
+                            source_request
+                        )
                     st.session_state["playfinder_recommended_app_ids"] = (
                         _merge_recommendation_history(
                             previous_app_ids,
@@ -489,8 +542,8 @@ def main() -> None:
                     st.session_state["playfinder_result"] = {
                         "query": user_input,
                         "error": (
-                            "Gemini could not understand your preferences. "
-                            f"Please try again. {error}"
+                            "PlayFinder could not classify or process your "
+                            f"request. Please try again. {error}"
                         ),
                     }
                 except SteamSearchUnavailable as error:
@@ -503,8 +556,18 @@ def main() -> None:
     if not isinstance(result, Mapping) or result.get("query") != user_input.strip():
         return
     if result.get("error"):
+        classification = result.get("intent_classification")
+        if classification:
+            st.caption(f"Intent classification: {classification}")
         st.error(result["error"])
         return
+    classification = result.get("intent_classification")
+    if classification in {"ambiguous", "out_of_scope"}:
+        st.caption(f"Intent classification: {classification}")
+        st.info(result["intent_message"])
+        return
+    if classification == "game_discovery":
+        st.caption("Intent classification: game_discovery")
     _render_results(result)
 
 

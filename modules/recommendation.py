@@ -8,6 +8,27 @@ from typing import Any
 
 MINIMUM_REVIEW_COUNT_FOR_RATING = 20
 NORMAL_REVIEW_COUNT_FOR_RATING = 100
+DIVERSITY_SCORE_GAP = 0.15
+RECENT_RECOMMENDATION_PENALTY = 0.03
+RANKING_WEIGHTS = {
+    "gameplay_preferences": 0.35,
+    "genre_reference_similarity": 0.30,
+    "steam_review_quality": 0.20,
+    "target_price_suitability": 0.15,
+}
+REVIEW_QUALITY_RANK_WEIGHT = 0.75
+REVIEW_CONFIDENCE_WEIGHT = 0.25
+_DIVERSITY_CATEGORY_EXCLUSIONS = {
+    "full controller support",
+    "multi player",
+    "remote play together",
+    "remote play on phone",
+    "remote play on tablet",
+    "remote play on tv",
+    "single player",
+    "steam achievements",
+    "steam trading cards",
+}
 
 STEAM_REVIEW_QUALITY_RANKS = {
     "overwhelmingly negative": 0,
@@ -60,6 +81,22 @@ def _read_preferences(preferences: Any) -> dict[str, Any]:
         if values.get("currency") != "SGD":
             raise ValueError("A maximum budget must use SGD.")
 
+    target_value = values.get("target_price")
+    target_price = None
+    if target_value is not None:
+        if isinstance(target_value, bool):
+            raise ValueError("Target price must be a non-negative number.")
+        try:
+            target_price = Decimal(str(target_value))
+        except (InvalidOperation, ValueError):
+            raise ValueError("Target price must be a non-negative number.") from None
+        if not target_price.is_finite() or target_price < 0:
+            raise ValueError("Target price must be a non-negative number.")
+        if budget is None or target_price > budget:
+            raise ValueError("Target price must be at or below the SGD budget.")
+        if values.get("currency") != "SGD":
+            raise ValueError("A target price must use SGD.")
+
     single_player = values.get("single_player_preference")
     if single_player is not None and not isinstance(single_player, bool):
         raise ValueError("Single-player preference must be true, false, or None.")
@@ -84,6 +121,10 @@ def _read_preferences(preferences: Any) -> dict[str, Any]:
         raise ValueError("Minimum review count must be a non-negative integer.")
 
     return {
+        "reference_games": _string_list(
+            values.get("reference_games", []),
+            "reference_games",
+        ),
         "genres": _string_list(values.get("genres", []), "genres"),
         "gameplay_preferences": _string_list(
             values.get("gameplay_preferences", []),
@@ -94,6 +135,7 @@ def _read_preferences(preferences: Any) -> dict[str, Any]:
             "excluded_features",
         ),
         "max_budget": budget,
+        "target_price": target_price,
         "minimum_review_quality": review_quality,
         "minimum_review_count": minimum_review_count,
         "single_player_preference": single_player,
@@ -187,56 +229,161 @@ def _rank_game(
     game: Mapping[str, Any],
     preferences: Mapping[str, Any],
 ) -> dict[str, Any]:
-    """Score only metadata that directly matches a stated preference."""
+    """Score evidence using normalized, documented recommendation dimensions.
+
+    Gameplay, Steam genre/reference, and Steam review quality use 35%, 30%,
+    and 20% of the available non-price weight. Review quality combines Steam's
+    descriptor rank with its positive-vote Wilson confidence. Verified
+    target-price proximity uses at most 15% when present. Unavailable
+    dimensions are omitted.
+    """
     searchable, categories = _metadata_strings(game)
-    score = 0
+    genre_names = game.get("genres")
+    genre_names = (
+        [value for value in genre_names if isinstance(value, str)]
+        if isinstance(genre_names, list)
+        else []
+    )
+    requested_genres = preferences["genres"]
+    genre_scores = []
     reasons = []
 
-    genres = game.get("genres")
-    genre_names = genres if isinstance(genres, list) else []
-    for requested_genre in preferences["genres"]:
-        if any(
-            _contains_phrase(genre, requested_genre)
-            or _contains_phrase(requested_genre, genre)
-            for genre in genre_names
-            if isinstance(genre, str)
-        ):
-            score += 2
+    if requested_genres and genre_names:
+        matched_genres = [
+            requested_genre
+            for requested_genre in requested_genres
+            if any(
+                _contains_phrase(genre, requested_genre)
+                or _contains_phrase(requested_genre, genre)
+                for genre in genre_names
+            )
+        ]
+        genre_scores.append(len(matched_genres) / len(requested_genres))
+        for requested_genre in matched_genres:
             reasons.append(f"Genre match: {requested_genre}")
 
-    for gameplay_preference in preferences["gameplay_preferences"]:
+    game_name = game.get("name")
+    reference_titles = preferences.get("reference_games", [])
+    exact_reference_match = (
+        isinstance(game_name, str)
+        and any(
+            _normalise_text(game_name) == _normalise_text(reference_title)
+            for reference_title in reference_titles
+        )
+    )
+    if exact_reference_match:
+        genre_scores.append(1.0)
+        reasons.append("Steam title matches a named reference game")
+
+    gameplay_preferences = preferences["gameplay_preferences"]
+    gameplay_matches = []
+    for gameplay_preference in gameplay_preferences:
         if any(_contains_phrase(metadata, gameplay_preference) for metadata in searchable):
-            score += 1
+            gameplay_matches.append(gameplay_preference)
             reasons.append(f"Metadata mentions: {gameplay_preference}")
 
+    gameplay_score = (
+        len(gameplay_matches) / len(gameplay_preferences)
+        if gameplay_preferences and searchable
+        else None
+    )
+    genre_reference_score = max(genre_scores) if genre_scores else None
+
     single_player_preference = preferences["single_player_preference"]
+    single_player_categories = any(
+        _contains_phrase(category, "single-player") for category in categories
+    )
+    multiplayer_categories = any(
+        _contains_phrase(category, "multi-player") for category in categories
+    )
     if single_player_preference is not None:
-        single_player_categories = any(
-            _contains_phrase(category, "single-player") for category in categories
-        )
-        multiplayer_categories = any(
-            _contains_phrase(category, "multi-player") for category in categories
-        )
         if single_player_preference and single_player_categories:
-            score += 2
             reasons.append("Steam categories list single-player")
         elif not single_player_preference and multiplayer_categories:
-            score += 2
             reasons.append("Steam categories list multi-player")
 
     result = dict(game)
-    result["recommendation_score"] = score
     result["match_reasons"] = reasons
-    if single_player_preference and not any(
-        _contains_phrase(category, "single-player") for category in categories
-    ):
+    if single_player_preference and not single_player_categories:
         result["single_player_match"] = "unknown"
     elif single_player_preference:
         result["single_player_match"] = "confirmed"
+    elif single_player_preference is False and multiplayer_categories:
+        result["single_player_match"] = "confirmed_multiplayer"
+    elif single_player_preference is False:
+        result["single_player_match"] = "unknown"
     else:
         result["single_player_match"] = "not_requested"
 
     review_evidence = _review_evidence(game)
+    review_score = None
+    if (
+        review_evidence["quality_rank"] is not None
+        and review_evidence["positive_percentage"] is not None
+    ):
+        review_score = (
+            REVIEW_QUALITY_RANK_WEIGHT * review_evidence["quality_rank"] / 8
+            + REVIEW_CONFIDENCE_WEIGHT * review_evidence["wilson_lower_bound"]
+        )
+
+    target_price_score = None
+    target_price = preferences["target_price"]
+    if target_price is not None:
+        verified_price = _explicit_sgd_price(game)
+        if verified_price is not None:
+            price_sgd = Decimal(verified_price) / 100
+        elif _has_explicit_free_price(game):
+            price_sgd = Decimal(0)
+        else:
+            price_sgd = None
+        if price_sgd is not None:
+            scale = max(
+                preferences["max_budget"] or Decimal(0),
+                target_price,
+                Decimal(1),
+            )
+            target_price_score = max(
+                0.0,
+                1.0 - float(abs(price_sgd - target_price) / scale),
+            )
+
+    components = {
+        "gameplay_preferences": gameplay_score,
+        "genre_reference_similarity": genre_reference_score,
+        "steam_review_quality": review_score,
+        "target_price_suitability": target_price_score,
+    }
+    non_price_dimensions = [
+        (name, value)
+        for name, value in components.items()
+        if name != "target_price_suitability" and value is not None
+    ]
+    available_weight = sum(RANKING_WEIGHTS[name] for name, _ in non_price_dimensions)
+    if available_weight:
+        relevance_score = sum(
+            RANKING_WEIGHTS[name] * value
+            for name, value in non_price_dimensions
+        ) / available_weight
+        if target_price_score is None:
+            score = relevance_score
+        else:
+            price_weight = RANKING_WEIGHTS["target_price_suitability"]
+            score = (1 - price_weight) * relevance_score + price_weight * target_price_score
+    elif target_price_score is not None:
+        relevance_score = None
+        score = target_price_score
+    else:
+        relevance_score = None
+        score = 0.0
+
+    result["recommendation_score"] = round(score, 6)
+    result["relevance_score"] = (
+        round(relevance_score, 6)
+        if relevance_score is not None
+        else None
+    )
+    result["ranking_components"] = components
+    result["ranking_weights"] = dict(RANKING_WEIGHTS)
     result["steam_positive_percentage"] = review_evidence["positive_percentage"]
     result["steam_review_confidence"] = review_evidence["wilson_lower_bound"]
     result["steam_review_quality_rank"] = review_evidence["quality_rank"]
@@ -316,11 +463,12 @@ def _review_evidence(game: Mapping[str, Any]) -> dict[str, Any]:
 def _sort_ranked(
     games: list[dict[str, Any]],
     *,
-    quality_requested: bool,
+    previously_recommended_app_ids: set[int],
 ) -> list[dict[str, Any]]:
-    """Sort by requested Steam review quality or by relevance, with stable ties."""
+    """Sort by relevance, lightly deprioritizing recently shown games."""
     def sort_key(game: Mapping[str, Any]) -> tuple[Any, ...]:
-        """Return a deterministic sort key for relevance and review evidence."""
+        """Return a deterministic relevance-first sort key."""
+        app_id = game.get("steam_appid")
         quality_rank = game.get("steam_review_quality_rank")
         confidence = game.get("steam_review_confidence")
         positive_percentage = game.get("steam_positive_percentage")
@@ -330,7 +478,18 @@ def _sort_ranked(
             if isinstance(review_count, Mapping)
             else None
         )
-        review_key = (
+        previously_recommended = (
+            isinstance(app_id, int)
+            and not isinstance(app_id, bool)
+            and app_id in previously_recommended_app_ids
+        )
+        adjusted_score = game["recommendation_score"] - (
+            RECENT_RECOMMENDATION_PENALTY if previously_recommended else 0
+        )
+        return (
+            -adjusted_score,
+            -game["recommendation_score"],
+            previously_recommended,
             -(quality_rank if isinstance(quality_rank, int) else -1),
             -(confidence if isinstance(confidence, (int, float)) else -1),
             -(
@@ -339,19 +498,72 @@ def _sort_ranked(
                 else -1
             ),
             -(review_count if isinstance(review_count, int) else -1),
-        )
-        relevance_key = (
-            -game["recommendation_score"],
             str(game.get("name") or "").casefold(),
-            str(game.get("steam_appid") or ""),
+            str(app_id or ""),
         )
-        if quality_requested:
-            return (*review_key, relevance_key[0], relevance_key[1], relevance_key[2])
-        return (relevance_key[0], *review_key, relevance_key[1], relevance_key[2])
 
-    return sorted(
-        games, key=sort_key
-    )
+    return sorted(games, key=sort_key)
+
+
+def _diversity_signature(game: Mapping[str, Any]) -> frozenset[str]:
+    """Build a Steam metadata signature without generic platform features."""
+    signature = set()
+    for field in ("genres", "categories"):
+        values = game.get(field)
+        if not isinstance(values, list):
+            continue
+        signature.update(
+            normalized
+            for value in values
+            if isinstance(value, str)
+            and (normalized := _normalise_text(value))
+            and normalized not in _DIVERSITY_CATEGORY_EXCLUSIONS
+        )
+    return frozenset(signature)
+
+
+def _is_redundant_by_metadata(
+    candidate: Mapping[str, Any],
+    selected: list[Mapping[str, Any]],
+) -> bool:
+    """Avoid near-identical genre/category profiles when metadata is available."""
+    candidate_signature = _diversity_signature(candidate)
+    for selected_game in selected:
+        selected_signature = _diversity_signature(selected_game)
+        if not candidate_signature and not selected_signature:
+            return True
+        if candidate_signature and selected_signature:
+            similarity = len(candidate_signature & selected_signature) / len(
+                candidate_signature | selected_signature
+            )
+            if similarity >= 0.8:
+                return True
+    return False
+
+
+def _select_diverse_games(
+    ranked_games: list[dict[str, Any]],
+    limit: int,
+) -> list[dict[str, Any]]:
+    """Greedily select distinct metadata profiles without large relevance loss."""
+    selected = []
+    if not ranked_games:
+        return selected
+    best_relevance = ranked_games[0].get("relevance_score")
+    for game in ranked_games:
+        relevance_score = game.get("relevance_score")
+        if (
+            isinstance(best_relevance, (int, float))
+            and isinstance(relevance_score, (int, float))
+            and best_relevance - relevance_score > DIVERSITY_SCORE_GAP
+        ):
+            break
+        if _is_redundant_by_metadata(game, selected):
+            continue
+        selected.append(game)
+        if len(selected) == limit:
+            break
+    return selected
 
 
 def _candidate_counts(
@@ -408,10 +620,29 @@ def _candidate_counts(
     }
 
 
+def _deduplicate_app_ids(games: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep the first record for each valid App ID and preserve invalid records."""
+    seen_app_ids = set()
+    unique_games = []
+    for game in games:
+        if not isinstance(game, Mapping):
+            unique_games.append(game)
+            continue
+        app_id = game.get("steam_appid")
+        if isinstance(app_id, int) and not isinstance(app_id, bool) and app_id > 0:
+            if app_id in seen_app_ids:
+                continue
+            seen_app_ids.add(app_id)
+        unique_games.append(game)
+    return unique_games
+
+
 def recommend_games(
     preferences: Any,
     games: list[dict[str, Any]],
     limit: int = 5,
+    *,
+    previously_recommended_app_ids: set[int] | None = None,
 ) -> dict[str, Any]:
     """Filter and rank games, separating unknown-price candidates when budgeted.
 
@@ -425,10 +656,16 @@ def recommend_games(
     if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 5:
         raise ValueError("Limit must be an integer from 1 to 5.")
 
+    games = _deduplicate_app_ids(games)
     recommendations = []
     price_unverified = []
     excluded = []
     candidate_counts = _candidate_counts(normalized_preferences, games)
+    previous_ids = {
+        app_id
+        for app_id in previously_recommended_app_ids or set()
+        if isinstance(app_id, int) and not isinstance(app_id, bool) and app_id > 0
+    }
     budget = normalized_preferences["max_budget"]
     minimum_review_quality = normalized_preferences["minimum_review_quality"]
     minimum_review_count = normalized_preferences["minimum_review_count"]
@@ -460,6 +697,30 @@ def recommend_games(
             reasons.append(
                 "Explicitly excluded feature in Steam metadata: "
                 + ", ".join(matching_exclusions)
+            )
+
+        _, categories = _metadata_strings(game)
+        has_single_player = any(
+            _contains_phrase(category, "single-player") for category in categories
+        )
+        has_multiplayer = any(
+            _contains_phrase(category, "multi-player") for category in categories
+        )
+        if (
+            normalized_preferences["single_player_preference"] is True
+            and has_multiplayer
+            and not has_single_player
+        ):
+            reasons.append(
+                "Steam categories confirm this game is multi-player only"
+            )
+        elif (
+            normalized_preferences["single_player_preference"] is False
+            and has_single_player
+            and not has_multiplayer
+        ):
+            reasons.append(
+                "Steam categories confirm this game is single-player only"
             )
 
         if budget is not None and not reasons:
@@ -517,16 +778,17 @@ def recommend_games(
         )
         recommendations.append(ranked_game)
 
-    quality_requested = minimum_review_quality is not None
+    ranked_recommendations = _sort_ranked(
+        recommendations,
+        previously_recommended_app_ids=previous_ids,
+    )
+    ranked_unverified = _sort_ranked(
+        price_unverified,
+        previously_recommended_app_ids=previous_ids,
+    )
     return {
-        "recommendations": _sort_ranked(
-            recommendations,
-            quality_requested=quality_requested,
-        )[:limit],
-        "price_unverified": _sort_ranked(
-            price_unverified,
-            quality_requested=quality_requested,
-        )[:limit],
+        "recommendations": _select_diverse_games(ranked_recommendations, limit),
+        "price_unverified": ranked_unverified[:limit],
         "excluded": excluded,
         "pipeline_counts": candidate_counts,
     }

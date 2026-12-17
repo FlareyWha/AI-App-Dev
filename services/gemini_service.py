@@ -17,6 +17,7 @@ from pydantic import (
     FiniteFloat,
     ValidationError,
     field_validator,
+    model_validator,
 )
 
 import config
@@ -59,8 +60,14 @@ the user explicitly states that preference.
 
 Return every schema field, using empty lists for unstated list preferences
 and null for unstated optional values. Preserve a stated budget as a number
-under maximum_budget. Only SGD is supported. Preserve any other explicitly
-requested currency so validation can reject it; never convert currency.
+under maximum_budget. Set target_price only when the user says a price is
+around or close to the budget, or gives a price range; use the stated budget
+for around/close wording and the range midpoint for a range. For a range, set
+maximum_budget to its upper end and target_price to its midpoint. Leave
+target_price null for a maximum-only request such as "below SGD 30". Do not
+prefer expensive games merely because a maximum budget was supplied. Only SGD
+is supported. Preserve any other explicitly requested currency so validation
+can reject it; never convert currency.
 """
 
 EXPLANATION_SYSTEM_PROMPT = f"""
@@ -100,6 +107,7 @@ class GamePreferences(BaseModel):
         ge=0,
         validation_alias=AliasChoices("maximum_budget", "max_budget"),
     )
+    target_price: FiniteFloat | None = Field(default=None, ge=0)
     currency: str | None
     minimum_review_quality: str | None
     minimum_review_count: int | None = Field(default=None, ge=0, strict=True)
@@ -147,6 +155,19 @@ class GamePreferences(BaseModel):
         if normalized not in labels:
             raise ValueError("Review quality must be a Steam review label.")
         return labels[normalized]
+
+    @model_validator(mode="after")
+    def validate_target_price(self) -> "GamePreferences":
+        """Require target prices to stay within the verified SGD budget."""
+        if self.target_price is not None:
+            if self.maximum_budget is None:
+                raise ValueError("A target price requires a maximum budget.")
+            if self.target_price > self.maximum_budget:
+                raise ValueError("Target price cannot exceed the maximum budget.")
+            if self.currency != "SGD":
+                raise ValueError("A target price must use SGD.")
+        return self
+
 
 def create_client() -> genai.Client:
     """Create a Gemini client from config or the GEMINI_API_KEY environment variable."""

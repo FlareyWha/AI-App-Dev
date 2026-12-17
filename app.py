@@ -25,9 +25,10 @@ from services.steam_service import (
 )
 
 MAX_SEARCH_TERMS = 3
-MAX_CANDIDATE_GAMES = 9
-MAX_CANDIDATES_PER_SEARCH_TERM = 3
+MAX_CANDIDATE_GAMES = 12
+MAX_CANDIDATES_PER_SEARCH_TERM = 4
 MAX_RECOMMENDATIONS = 5
+MAX_PREVIOUS_APP_IDS = 50
 STEAM_STORE_URL = "https://store.steampowered.com/app/"
 DEFAULT_DISCOVERY_TERMS = ("action", "adventure", "strategy")
 
@@ -37,24 +38,32 @@ class SteamSearchUnavailable(RuntimeError):
 
 
 def _build_search_terms(preferences: GamePreferences) -> list[str]:
-    """Prioritize stated preferences, then use a bounded variety of broad queries."""
-    source = (
-        preferences.reference_games
-        + preferences.genres
-        + preferences.gameplay_preferences
-    )
+    """Build bounded, varied queries from distinct preference dimensions."""
+    groups = [
+        preferences.reference_games,
+        preferences.genres,
+        preferences.gameplay_preferences,
+    ]
     if not preferences.reference_games and not preferences.genres:
-        source += list(DEFAULT_DISCOVERY_TERMS)
+        groups = [
+            preferences.gameplay_preferences,
+            list(DEFAULT_DISCOVERY_TERMS),
+        ]
+
     terms = []
-    for value in source:
-        term = value.strip()
-        if term and term.casefold() not in {item.casefold() for item in terms}:
-            terms.append(term)
-        if len(terms) == MAX_SEARCH_TERMS:
-            break
+    for index in range(max((len(group) for group in groups), default=0)):
+        for group in groups:
+            if index >= len(group):
+                continue
+            term = group[index].strip()
+            if term and term.casefold() not in {item.casefold() for item in terms}:
+                terms.append(term)
+            if len(terms) == MAX_SEARCH_TERMS:
+                return terms
+
     if not terms:
         terms.extend(DEFAULT_DISCOVERY_TERMS)
-    return terms
+    return terms[:MAX_SEARCH_TERMS]
 
 
 def _fetch_candidate_games(
@@ -213,7 +222,11 @@ def _steam_review_label(game: Mapping[str, Any]) -> str:
     return "Steam user-review summary unavailable"
 
 
-def _run_recommendation(user_input: str) -> dict[str, Any]:
+def _run_recommendation(
+    user_input: str,
+    *,
+    previously_recommended_app_ids: set[int] | None = None,
+) -> dict[str, Any]:
     """Run preference extraction, bounded Steam retrieval, and ranking."""
     preferences, preference_model = extract_preferences(user_input)
     preferences = GamePreferences.model_validate(preferences)
@@ -224,6 +237,7 @@ def _run_recommendation(user_input: str) -> dict[str, Any]:
         preferences,
         games,
         limit=MAX_RECOMMENDATIONS,
+        previously_recommended_app_ids=previously_recommended_app_ids,
     )
     recommendations = ranked["recommendations"]
     explanation = None
@@ -388,6 +402,32 @@ def _empty_results_message(result: Mapping[str, Any]) -> str:
     return "No games could be verified as matching your budget and preferences."
 
 
+def _merge_recommendation_history(
+    previous_app_ids: list[Any],
+    recommendations: list[Mapping[str, Any]],
+) -> list[int]:
+    """Keep a bounded, session-only history of recently surfaced App IDs."""
+    current_app_ids = []
+    for game in recommendations:
+        app_id = game.get("steam_appid")
+        if isinstance(app_id, int) and not isinstance(app_id, bool) and app_id > 0:
+            if app_id not in current_app_ids:
+                current_app_ids.append(app_id)
+
+    history = []
+    for app_id in previous_app_ids:
+        if (
+            isinstance(app_id, int)
+            and not isinstance(app_id, bool)
+            and app_id > 0
+            and app_id not in current_app_ids
+            and app_id not in history
+        ):
+            history.append(app_id)
+    history.extend(current_app_ids)
+    return history[-MAX_PREVIOUS_APP_IDS:]
+
+
 def main() -> None:
     """Render the PlayFinder interface and process explicit form submissions."""
     st.set_page_config(page_title="PlayFinder", page_icon="🎮", layout="centered")
@@ -421,8 +461,29 @@ def main() -> None:
         else:
             with st.spinner("Finding games and checking Steam details..."):
                 try:
-                    st.session_state["playfinder_result"] = _run_recommendation(
-                        user_input.strip()
+                    previous_app_ids = st.session_state.get(
+                        "playfinder_recommended_app_ids",
+                        [],
+                    )
+                    if not isinstance(previous_app_ids, list):
+                        previous_app_ids = []
+                    previous_set = {
+                        app_id
+                        for app_id in previous_app_ids
+                        if isinstance(app_id, int)
+                        and not isinstance(app_id, bool)
+                        and app_id > 0
+                    }
+                    result = _run_recommendation(
+                        user_input.strip(),
+                        previously_recommended_app_ids=previous_set,
+                    )
+                    st.session_state["playfinder_result"] = result
+                    st.session_state["playfinder_recommended_app_ids"] = (
+                        _merge_recommendation_history(
+                            previous_app_ids,
+                            result["recommendations"],
+                        )
                     )
                 except GeminiServiceError as error:
                     st.session_state["playfinder_result"] = {

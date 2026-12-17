@@ -10,6 +10,7 @@ from typing import Any
 from google import genai
 from google.genai import types
 from pydantic import (
+    AliasChoices,
     BaseModel,
     ConfigDict,
     Field,
@@ -46,12 +47,20 @@ gameplay_preferences. Do not treat inferred traits as verified Steam
 metadata. Explicit user preferences and exclusions always take precedence.
 
 Do not treat a reference game's price or other Steam data as known. Do not
-invent a budget: use null when the user gave none. Set
-single_player_preference only when the user explicitly states that preference.
+invent a budget or rating preference: use null when the user gave none. Set
+minimum_review_quality to Very Positive when the user asks for high/highly
+rated games, unless they specify another Steam review quality threshold. Use
+only the following Steam user-review labels: Overwhelmingly Positive, Very
+Positive, Positive, Mostly Positive, Mixed, Mostly Negative, Negative, Very
+Negative, Overwhelmingly Negative. Extract minimum_review_count only when the
+user explicitly states a count; otherwise use null. Do not use Metacritic
+scores as Steam user-review ratings. Set single_player_preference only when
+the user explicitly states that preference.
+
 Return every schema field, using empty lists for unstated list preferences
-and null for unstated optional values. Preserve the user's stated budget as a
-number. Only SGD is supported. Preserve any other explicitly requested
-currency so validation can reject it; never convert currency.
+and null for unstated optional values. Preserve a stated budget as a number
+under maximum_budget. Only SGD is supported. Preserve any other explicitly
+requested currency so validation can reject it; never convert currency.
 """
 
 EXPLANATION_SYSTEM_PROMPT = f"""
@@ -86,9 +95,20 @@ class GamePreferences(BaseModel):
     genres: list[str]
     gameplay_preferences: list[str]
     excluded_features: list[str]
-    max_budget: FiniteFloat | None = Field(ge=0)
+    maximum_budget: FiniteFloat | None = Field(
+        default=None,
+        ge=0,
+        validation_alias=AliasChoices("maximum_budget", "max_budget"),
+    )
     currency: str | None
+    minimum_review_quality: str | None
+    minimum_review_count: int | None = Field(default=None, ge=0, strict=True)
     single_player_preference: bool | None
+
+    @property
+    def max_budget(self) -> float | None:
+        """Preserve compatibility with callers using the earlier budget name."""
+        return self.maximum_budget
 
     @field_validator("currency")
     @classmethod
@@ -100,6 +120,33 @@ class GamePreferences(BaseModel):
             raise ValueError("Only SGD is supported.")
         return "SGD"
 
+    @field_validator("minimum_review_quality")
+    @classmethod
+    def validate_review_quality(cls, value: str | None) -> str | None:
+        """Normalize common rating requests to Steam's official labels."""
+        if value is None:
+            return None
+        labels = {
+            "overwhelmingly positive": "Overwhelmingly Positive",
+            "very positive": "Very Positive",
+            "positive": "Positive",
+            "mostly positive": "Mostly Positive",
+            "mixed": "Mixed",
+            "mostly negative": "Mostly Negative",
+            "negative": "Negative",
+            "very negative": "Very Negative",
+            "overwhelmingly negative": "Overwhelmingly Negative",
+        }
+        normalized = " ".join(value.casefold().replace("-", " ").split())
+        if normalized in {"high", "high ratings", "highly rated"}:
+            return "Very Positive"
+        for suffix in (" or better", " or higher", " reviews"):
+            normalized = normalized.removesuffix(suffix)
+        if normalized.startswith("at least "):
+            normalized = normalized.removeprefix("at least ")
+        if normalized not in labels:
+            raise ValueError("Review quality must be a Steam review label.")
+        return labels[normalized]
 
 def create_client() -> genai.Client:
     """Create a Gemini client from config or the GEMINI_API_KEY environment variable."""

@@ -3,7 +3,23 @@
 import re
 from collections.abc import Mapping
 from decimal import Decimal, InvalidOperation
+from math import log, sqrt
 from typing import Any
+
+MINIMUM_REVIEW_COUNT_FOR_RATING = 20
+NORMAL_REVIEW_COUNT_FOR_RATING = 100
+
+STEAM_REVIEW_QUALITY_RANKS = {
+    "overwhelmingly negative": 0,
+    "very negative": 1,
+    "negative": 2,
+    "mostly negative": 3,
+    "mixed": 4,
+    "mostly positive": 5,
+    "positive": 6,
+    "very positive": 7,
+    "overwhelmingly positive": 8,
+}
 
 
 def _preferences_as_mapping(preferences: Any) -> Mapping[str, Any]:
@@ -30,7 +46,7 @@ def _string_list(value: Any, field_name: str) -> list[str]:
 def _read_preferences(preferences: Any) -> dict[str, Any]:
     """Validate the preference values used by eligibility and ranking."""
     values = _preferences_as_mapping(preferences)
-    budget_value = values.get("max_budget")
+    budget_value = values.get("maximum_budget", values.get("max_budget"))
     budget = None
     if budget_value is not None:
         if isinstance(budget_value, bool):
@@ -48,6 +64,25 @@ def _read_preferences(preferences: Any) -> dict[str, Any]:
     if single_player is not None and not isinstance(single_player, bool):
         raise ValueError("Single-player preference must be true, false, or None.")
 
+    review_quality = values.get("minimum_review_quality")
+    if review_quality is not None:
+        if not isinstance(review_quality, str):
+            raise ValueError("Minimum review quality must be a Steam review label.")
+        review_quality = " ".join(review_quality.casefold().split())
+        if review_quality in {"high", "high ratings", "highly rated"}:
+            review_quality = "very positive"
+        if review_quality not in STEAM_REVIEW_QUALITY_RANKS:
+            raise ValueError("Minimum review quality must be a Steam review label.")
+        review_quality = review_quality.title()
+
+    minimum_review_count = values.get("minimum_review_count")
+    if minimum_review_count is not None and (
+        isinstance(minimum_review_count, bool)
+        or not isinstance(minimum_review_count, int)
+        or minimum_review_count < 0
+    ):
+        raise ValueError("Minimum review count must be a non-negative integer.")
+
     return {
         "genres": _string_list(values.get("genres", []), "genres"),
         "gameplay_preferences": _string_list(
@@ -59,6 +94,8 @@ def _read_preferences(preferences: Any) -> dict[str, Any]:
             "excluded_features",
         ),
         "max_budget": budget,
+        "minimum_review_quality": review_quality,
+        "minimum_review_count": minimum_review_count,
         "single_player_preference": single_player,
     }
 
@@ -117,6 +154,16 @@ def _explicit_sgd_price(game: Mapping[str, Any]) -> int | None:
 def _has_explicit_free_price(game: Mapping[str, Any]) -> bool:
     """Recognize only Steam's explicit free flag when no price overview exists."""
     return game.get("is_free") is True and game.get("price_overview") is None
+
+
+def _is_within_budget(game: Mapping[str, Any], budget: Decimal | None) -> bool:
+    """Check only explicit free status or a verified SGD final price."""
+    if budget is None:
+        return True
+    price = _explicit_sgd_price(game)
+    if price is None:
+        return _has_explicit_free_price(game)
+    return Decimal(price) <= budget * 100
 
 
 def _price_is_unverified(game: Mapping[str, Any]) -> bool:
@@ -188,26 +235,184 @@ def _rank_game(
         result["single_player_match"] = "confirmed"
     else:
         result["single_player_match"] = "not_requested"
+
+    review_evidence = _review_evidence(game)
+    result["steam_positive_percentage"] = review_evidence["positive_percentage"]
+    result["steam_review_confidence"] = review_evidence["wilson_lower_bound"]
+    result["steam_review_quality_rank"] = review_evidence["quality_rank"]
+    review_count = review_evidence["total_reviews"]
+    if (
+        preferences["minimum_review_quality"] is not None
+        and isinstance(review_count, int)
+        and MINIMUM_REVIEW_COUNT_FOR_RATING <= review_count
+        < NORMAL_REVIEW_COUNT_FOR_RATING
+    ):
+        result["review_sample_warning"] = (
+            "Limited review sample: fewer than 100 Steam reviews."
+        )
     return result
 
 
-def _sort_ranked(games: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Sort by score and then stable title and App ID tie-breakers."""
-    return sorted(
-        games,
-        key=lambda game: (
+def _review_evidence(game: Mapping[str, Any]) -> dict[str, Any]:
+    """Derive rating and confidence metrics only from complete Steam review data."""
+    summary = game.get("steam_reviews")
+    if not isinstance(summary, Mapping):
+        return {
+            "quality_rank": None,
+            "total_reviews": None,
+            "positive_percentage": None,
+            "wilson_lower_bound": None,
+        }
+
+    description = summary.get("review_score_desc")
+    quality_rank = (
+        STEAM_REVIEW_QUALITY_RANKS.get(description.casefold())
+        if isinstance(description, str)
+        else None
+    )
+    positive = summary.get("total_positive")
+    negative = summary.get("total_negative")
+    total = summary.get("total_reviews")
+    if any(
+        isinstance(value, bool) or not isinstance(value, int) or value < 0
+        for value in (positive, negative, total)
+    ):
+        return {
+            "quality_rank": quality_rank,
+            "total_reviews": (
+                total
+                if isinstance(total, int)
+                and not isinstance(total, bool)
+                and total >= 0
+                else None
+            ),
+            "positive_percentage": None,
+            "wilson_lower_bound": None,
+        }
+
+    votes = positive + negative
+    if votes == 0 or votes != total:
+        positive_percentage = None
+        confidence = None
+    else:
+        positive_percentage = positive / votes * 100
+        proportion = positive / votes
+        z_score = 1.96
+        denominator = 1 + z_score**2 / votes
+        center = proportion + z_score**2 / (2 * votes)
+        margin = z_score * sqrt(
+            (proportion * (1 - proportion) + z_score**2 / (4 * votes)) / votes
+        )
+        confidence = (center - margin) / denominator
+
+    return {
+        "quality_rank": quality_rank,
+        "total_reviews": total,
+        "positive_percentage": positive_percentage,
+        "wilson_lower_bound": confidence,
+    }
+
+
+def _sort_ranked(
+    games: list[dict[str, Any]],
+    *,
+    quality_requested: bool,
+) -> list[dict[str, Any]]:
+    """Sort by requested Steam review quality or by relevance, with stable ties."""
+    def sort_key(game: Mapping[str, Any]) -> tuple[Any, ...]:
+        """Return a deterministic sort key for relevance and review evidence."""
+        quality_rank = game.get("steam_review_quality_rank")
+        confidence = game.get("steam_review_confidence")
+        positive_percentage = game.get("steam_positive_percentage")
+        review_count = game.get("steam_reviews")
+        review_count = (
+            review_count.get("total_reviews")
+            if isinstance(review_count, Mapping)
+            else None
+        )
+        review_key = (
+            -(quality_rank if isinstance(quality_rank, int) else -1),
+            -(confidence if isinstance(confidence, (int, float)) else -1),
+            -(
+                positive_percentage
+                if isinstance(positive_percentage, (int, float))
+                else -1
+            ),
+            -(review_count if isinstance(review_count, int) else -1),
+        )
+        relevance_key = (
             -game["recommendation_score"],
             str(game.get("name") or "").casefold(),
             str(game.get("steam_appid") or ""),
-        ),
+        )
+        if quality_requested:
+            return (*review_key, relevance_key[0], relevance_key[1], relevance_key[2])
+        return (relevance_key[0], *review_key, relevance_key[1], relevance_key[2])
+
+    return sorted(
+        games, key=sort_key
     )
+
+
+def _candidate_counts(
+    preferences: Mapping[str, Any],
+    games: list[dict[str, Any]],
+) -> dict[str, int]:
+    """Count budget and review stages independently of recommendation ranking."""
+    budget = preferences["max_budget"]
+    within_budget = [
+        game
+        for game in games
+        if isinstance(game, Mapping) and _is_within_budget(game, budget)
+    ]
+    review_summaries = [
+        game
+        for game in within_budget
+        if isinstance(game.get("steam_reviews"), Mapping)
+    ]
+    evidence = [(game, _review_evidence(game)) for game in review_summaries]
+    review_data_available = [
+        (game, item)
+        for game, item in evidence
+        if item["quality_rank"] is not None
+        and item["positive_percentage"] is not None
+    ]
+    required_count = preferences["minimum_review_count"] or 0
+    if preferences["minimum_review_quality"] is not None:
+        required_count = max(required_count, MINIMUM_REVIEW_COUNT_FOR_RATING)
+    review_count_eligible = [
+        (game, item)
+        for game, item in review_data_available
+        if item["total_reviews"] is not None
+        and item["total_reviews"] >= required_count
+    ]
+    quality_rank = (
+        STEAM_REVIEW_QUALITY_RANKS[
+            preferences["minimum_review_quality"].casefold()
+        ]
+        if preferences["minimum_review_quality"] is not None
+        else None
+    )
+    meets_quality = [
+        (game, item)
+        for game, item in review_count_eligible
+        if quality_rank is not None and item["quality_rank"] >= quality_rank
+    ]
+    return {
+        "discovered": len(games),
+        "within_budget": len(within_budget),
+        "review_summaries": len(review_summaries),
+        "review_data_available": len(review_data_available),
+        "review_count_eligible": len(review_count_eligible),
+        "meets_quality_threshold": len(meets_quality),
+    }
 
 
 def recommend_games(
     preferences: Any,
     games: list[dict[str, Any]],
     limit: int = 5,
-) -> dict[str, list[dict[str, Any]]]:
+) -> dict[str, Any]:
     """Filter and rank games, separating unknown-price candidates when budgeted.
 
     With a budget, unknown/non-SGD prices are returned separately rather than
@@ -223,7 +428,16 @@ def recommend_games(
     recommendations = []
     price_unverified = []
     excluded = []
+    candidate_counts = _candidate_counts(normalized_preferences, games)
     budget = normalized_preferences["max_budget"]
+    minimum_review_quality = normalized_preferences["minimum_review_quality"]
+    minimum_review_count = normalized_preferences["minimum_review_count"]
+    requires_review_quality = minimum_review_quality is not None
+    review_quality_rank = (
+        STEAM_REVIEW_QUALITY_RANKS[minimum_review_quality.casefold()]
+        if minimum_review_quality is not None
+        else None
+    )
 
     for game in games:
         reasons = []
@@ -261,6 +475,36 @@ def recommend_games(
             if Decimal(final_minor_units) > budget * 100:
                 reasons.append("Verified SGD price exceeds maximum budget")
 
+        if not reasons and (
+            requires_review_quality or minimum_review_count is not None
+        ):
+            review_evidence = _review_evidence(game)
+            review_count = review_evidence["total_reviews"]
+            required_count = minimum_review_count or 0
+            if requires_review_quality:
+                required_count = max(
+                    required_count,
+                    MINIMUM_REVIEW_COUNT_FOR_RATING,
+                )
+            if review_count is None:
+                reasons.append("Steam review summary is unavailable or incomplete")
+            elif review_count < required_count:
+                reasons.append(
+                    f"Insufficient Steam reviews (requires at least {required_count})"
+                )
+
+            if requires_review_quality and not reasons:
+                actual_quality_rank = review_evidence["quality_rank"]
+                if (
+                    actual_quality_rank is None
+                    or review_evidence["positive_percentage"] is None
+                ):
+                    reasons.append("Steam review quality data is incomplete")
+                elif actual_quality_rank < review_quality_rank:
+                    reasons.append(
+                        f"Steam review quality is below {minimum_review_quality}"
+                    )
+
         if reasons:
             excluded.append({"game": dict(game), "reasons": reasons})
             continue
@@ -273,8 +517,16 @@ def recommend_games(
         )
         recommendations.append(ranked_game)
 
+    quality_requested = minimum_review_quality is not None
     return {
-        "recommendations": _sort_ranked(recommendations)[:limit],
-        "price_unverified": _sort_ranked(price_unverified)[:limit],
+        "recommendations": _sort_ranked(
+            recommendations,
+            quality_requested=quality_requested,
+        )[:limit],
+        "price_unverified": _sort_ranked(
+            price_unverified,
+            quality_requested=quality_requested,
+        )[:limit],
         "excluded": excluded,
+        "pipeline_counts": candidate_counts,
     }

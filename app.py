@@ -6,32 +6,45 @@ from urllib.parse import urlsplit
 
 import streamlit as st
 
-from modules.recommendation import recommend_games
+from modules.recommendation import (
+    MINIMUM_REVIEW_COUNT_FOR_RATING,
+    NORMAL_REVIEW_COUNT_FOR_RATING,
+    recommend_games,
+)
 from services.gemini_service import (
     GamePreferences,
     GeminiServiceError,
     explain_recommendations,
     extract_preferences,
 )
-from services.steam_service import SteamServiceError, get_game_details, search_games
+from services.steam_service import (
+    SteamServiceError,
+    get_game_details,
+    get_review_summary,
+    search_games,
+)
 
-MAX_SEARCH_TERMS = 2
-MAX_CANDIDATE_GAMES = 8
+MAX_SEARCH_TERMS = 3
+MAX_CANDIDATE_GAMES = 9
+MAX_CANDIDATES_PER_SEARCH_TERM = 3
 MAX_RECOMMENDATIONS = 5
 STEAM_STORE_URL = "https://store.steampowered.com/app/"
+DEFAULT_DISCOVERY_TERMS = ("action", "adventure", "strategy")
 
 
 class SteamSearchUnavailable(RuntimeError):
     """Raised when every Steam search request fails."""
 
 
-def _build_search_terms(preferences: GamePreferences, user_input: str) -> list[str]:
-    """Prioritize named reference games, then search extracted preferences."""
+def _build_search_terms(preferences: GamePreferences) -> list[str]:
+    """Prioritize stated preferences, then use a bounded variety of broad queries."""
     source = (
         preferences.reference_games
         + preferences.genres
         + preferences.gameplay_preferences
     )
+    if not preferences.reference_games and not preferences.genres:
+        source += list(DEFAULT_DISCOVERY_TERMS)
     terms = []
     for value in source:
         term = value.strip()
@@ -40,16 +53,14 @@ def _build_search_terms(preferences: GamePreferences, user_input: str) -> list[s
         if len(terms) == MAX_SEARCH_TERMS:
             break
     if not terms:
-        fallback = " ".join(user_input.split())[:80]
-        if fallback:
-            terms.append(fallback)
+        terms.extend(DEFAULT_DISCOVERY_TERMS)
     return terms
 
 
 def _fetch_candidate_games(
     search_terms: list[str],
 ) -> tuple[list[dict[str, Any]], list[str], list[str]]:
-    """Search a small number of terms and retrieve up to eight distinct games."""
+    """Search bounded terms and take a few distinct candidates from each."""
     search_results: dict[int, dict[str, int | str]] = {}
     search_errors = []
     successful_searches = 0
@@ -62,18 +73,21 @@ def _fetch_candidate_games(
             search_errors.append(str(error))
             continue
 
+        term_candidate_count = 0
         for result in results:
             app_id = result.get("steam_appid")
             if (
                 isinstance(app_id, int)
                 and not isinstance(app_id, bool)
                 and app_id > 0
+                and app_id not in search_results
             ):
-                search_results.setdefault(app_id, result)
+                search_results[app_id] = result
+                term_candidate_count += 1
             if len(search_results) >= MAX_CANDIDATE_GAMES:
                 break
-        if len(search_results) >= MAX_CANDIDATE_GAMES:
-            break
+            if term_candidate_count >= MAX_CANDIDATES_PER_SEARCH_TERM:
+                break
 
     if successful_searches == 0:
         raise SteamSearchUnavailable(
@@ -98,6 +112,10 @@ def _fetch_candidate_games(
             and not isinstance(verified_app_id, bool)
             and verified_app_id == app_id
         ):
+            try:
+                game["steam_reviews"] = get_review_summary(app_id)
+            except SteamServiceError:
+                game["steam_reviews"] = None
             games.append(game)
         else:
             detail_errors.append(str(app_id))
@@ -160,11 +178,46 @@ def _discount_label(game: Mapping[str, Any]) -> str | None:
     return None
 
 
+def _steam_review_label(game: Mapping[str, Any]) -> str:
+    """Display Steam's user-review descriptor and verified vote totals."""
+    summary = game.get("steam_reviews")
+    if not isinstance(summary, Mapping):
+        return "Steam user-review summary unavailable"
+
+    description = summary.get("review_score_desc")
+    positive = summary.get("total_positive")
+    negative = summary.get("total_negative")
+    total = summary.get("total_reviews")
+    complete_counts = (
+        isinstance(positive, int)
+        and not isinstance(positive, bool)
+        and isinstance(negative, int)
+        and not isinstance(negative, bool)
+        and isinstance(total, int)
+        and not isinstance(total, bool)
+        and positive >= 0
+        and negative >= 0
+        and total > 0
+        and positive + negative == total
+    )
+    if complete_counts:
+        percentage = positive / total * 100
+        descriptor = (
+            f"{description}; "
+            if isinstance(description, str) and description.strip()
+            else ""
+        )
+        return f"{descriptor}{percentage:.1f}% positive from {total:,} Steam reviews"
+    if isinstance(description, str) and description.strip():
+        return f"{description}; Steam review counts unavailable"
+    return "Steam user-review summary unavailable"
+
+
 def _run_recommendation(user_input: str) -> dict[str, Any]:
     """Run preference extraction, bounded Steam retrieval, and ranking."""
     preferences, preference_model = extract_preferences(user_input)
     preferences = GamePreferences.model_validate(preferences)
-    search_terms = _build_search_terms(preferences, user_input)
+    search_terms = _build_search_terms(preferences)
     games, search_errors, detail_errors = _fetch_candidate_games(search_terms)
 
     ranked = recommend_games(
@@ -196,6 +249,7 @@ def _run_recommendation(user_input: str) -> dict[str, Any]:
         "recommendations": recommendations,
         "price_unverified": ranked["price_unverified"],
         "excluded": ranked["excluded"],
+        "pipeline_counts": ranked["pipeline_counts"],
         "search_errors": search_errors,
         "detail_error_count": len(detail_errors),
         "explanation": explanation,
@@ -224,6 +278,10 @@ def _render_game(game: Mapping[str, Any]) -> None:
             use_container_width=False,
         )
         st.write(f"**Price:** {_price_label(game)}")
+        st.write(f"**Steam user reviews:** {_steam_review_label(game)}")
+        review_warning = game.get("review_sample_warning")
+        if isinstance(review_warning, str) and review_warning:
+            st.caption(review_warning)
 
         discount = _discount_label(game)
         if discount:
@@ -270,7 +328,7 @@ def _render_results(result: Mapping[str, Any]) -> None:
         for game in recommendations:
             _render_game(game)
     else:
-        st.info("No games could be verified as matching your budget and preferences.")
+        st.info(_empty_results_message(result))
 
     price_unverified = result["price_unverified"]
     if price_unverified:
@@ -281,6 +339,53 @@ def _render_results(result: Mapping[str, Any]) -> None:
         )
         for game in price_unverified:
             _render_game(game)
+
+
+def _empty_results_message(result: Mapping[str, Any]) -> str:
+    """Explain which candidate stage prevented recommendations."""
+    preferences = result["preferences"]
+    counts = result.get("pipeline_counts", {})
+    if not counts.get("discovered"):
+        return "No games were discovered with usable Steam details."
+
+    if preferences.maximum_budget is not None and not counts.get("within_budget"):
+        if result["price_unverified"]:
+            return (
+                "No games could be verified within your SGD budget. "
+                "Some candidates have unavailable or unverified prices."
+            )
+        return (
+            "No discovered games have a verified SGD price at or below "
+            f"S${preferences.maximum_budget:.2f}."
+        )
+
+    if preferences.minimum_review_quality:
+        context = (
+            "within your budget"
+            if preferences.maximum_budget is not None
+            else "among the discovered games"
+        )
+        if not counts.get("review_data_available"):
+            return (
+                f"Games {context} were found, but Steam review data is "
+                "unavailable or incomplete."
+            )
+        if counts.get("meets_quality_threshold"):
+            return (
+                "Some games met the price and Steam review checks, but none "
+                "met all of your other hard preferences."
+            )
+        return (
+            f"Games {context} were found, but none meet the requested Steam "
+            "review-quality threshold. At least "
+            f"{MINIMUM_REVIEW_COUNT_FOR_RATING} reviews are required; "
+            f"{MINIMUM_REVIEW_COUNT_FOR_RATING}-"
+            f"{NORMAL_REVIEW_COUNT_FOR_RATING - 1} may qualify with a limited-"
+            f"sample warning, while {NORMAL_REVIEW_COUNT_FOR_RATING}+ is the "
+            "normal review sample."
+        )
+
+    return "No games could be verified as matching your budget and preferences."
 
 
 def main() -> None:

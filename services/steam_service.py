@@ -1,5 +1,6 @@
 """Small, validated client for Steam Storefront search and app details."""
 
+import json
 from typing import Any
 
 import requests
@@ -12,6 +13,9 @@ from config import (
 
 STORE_SEARCH_URL = "https://store.steampowered.com/api/storesearch/"
 APP_DETAILS_URL = "https://store.steampowered.com/api/appdetails"
+APP_REVIEWS_URL = (
+    "https://api.steampowered.com/IUserReviewsService/GetAppReviews/v1/"
+)
 
 
 class SteamServiceError(RuntimeError):
@@ -77,6 +81,14 @@ def _integer_or_none(value: Any) -> int | None:
     """Return an integer value without treating booleans as prices or scores."""
     if isinstance(value, int) and not isinstance(value, bool):
         return value
+    return None
+
+
+def _nonnegative_count(value: Any) -> int | None:
+    """Return a valid non-negative Steam review count."""
+    count = _integer_or_none(value)
+    if count is not None and count >= 0:
+        return count
     return None
 
 
@@ -222,3 +234,49 @@ def get_game_details(app_id: int) -> dict[str, Any] | None:
     if not isinstance(data, dict):
         raise SteamServiceError("Steam app details returned malformed game data.")
     return _normalise_game(data, normalized_app_id)
+
+
+def get_review_summary(app_id: int) -> dict[str, Any] | None:
+    """Retrieve Steam user-review totals and quality for one App ID."""
+    normalized_app_id = _positive_app_id(app_id)
+    if normalized_app_id is None:
+        raise ValueError("App ID must be a positive integer.")
+
+    payload = _request_json(
+        APP_REVIEWS_URL,
+        {
+            "input_json": json.dumps(
+                {
+                    "appid": normalized_app_id,
+                    "filter": 0,
+                    "languages": ["all"],
+                    "review_type": 0,
+                    "purchase_type": 1,
+                    "num_per_page": 1,
+                    "day_range": 0,
+                },
+                separators=(",", ":"),
+            )
+        },
+        "review summary",
+    )
+    if not isinstance(payload, dict):
+        raise SteamServiceError("Steam review summary returned malformed data.")
+
+    response_data = payload.get("response")
+    if not isinstance(response_data, dict):
+        raise SteamServiceError("Steam review summary returned malformed data.")
+    summary = response_data.get("query_summary")
+    if not isinstance(summary, dict):
+        return None
+
+    review_score_desc = _string_or_none(summary.get("review_score_desc"))
+    normalized = {
+        "review_score_desc": review_score_desc,
+        "total_positive": _nonnegative_count(summary.get("total_positive")),
+        "total_negative": _nonnegative_count(summary.get("total_negative")),
+        "total_reviews": _nonnegative_count(summary.get("total_reviews")),
+    }
+    if all(value is None for value in normalized.values()):
+        return None
+    return normalized

@@ -10,7 +10,7 @@ from pydantic import ValidationError
 
 import config
 from modules.recommendation import find_preference_conflicts
-from services import gemini_service
+from services import gemini_client, gemini_explanations, gemini_service
 from services.gemini_service import (
     GamePreferences,
     GeminiServiceError,
@@ -56,7 +56,7 @@ def _preference_data(**overrides):
 def _extract_with_payload(monkeypatch, user_text, payload, **kwargs):
     """Run preference extraction against a deterministic structured response."""
     monkeypatch.setattr(
-        gemini_service,
+        gemini_client,
         "CANDIDATE_MODELS",
         ("gemini-price-model",),
     )
@@ -227,7 +227,7 @@ def test_http_400_preserves_api_error_and_does_not_try_another_model(monkeypatch
 def test_preference_extraction_validates_schema_and_reports_model(monkeypatch):
     """Preference extraction returns validated values and the successful model."""
     monkeypatch.setattr(
-        gemini_service,
+        gemini_client,
         "CANDIDATE_MODELS",
         ("gemini-preference-model",),
     )
@@ -315,7 +315,7 @@ def test_price_extraction_does_not_invent_constraints_when_none_are_stated(
 ):
     """Unstated prices from model output are cleared instead of becoming limits."""
     monkeypatch.setattr(
-        gemini_service,
+        gemini_client,
         "CANDIDATE_MODELS",
         ("gemini-price-model",),
     )
@@ -699,7 +699,7 @@ def test_extraction_keeps_reference_genre_gameplay_and_mode_fields_separate(
 ):
     """Preference values are preserved in their distinct schema fields."""
     monkeypatch.setattr(
-        gemini_service,
+        gemini_client,
         "CANDIDATE_MODELS",
         ("gemini-preference-model",),
     )
@@ -726,7 +726,7 @@ def test_request_intent_classification_is_structured_and_uses_supplied_context(
 ):
     """Intent classification is validated before preference extraction."""
     monkeypatch.setattr(
-        gemini_service,
+        gemini_client,
         "CANDIDATE_MODELS",
         ("gemini-intent-model",),
     )
@@ -799,7 +799,7 @@ def test_request_intent_parser_accepts_only_supported_categories(classification)
 def test_invalid_intent_response_raises_instead_of_defaulting(monkeypatch):
     """Invalid classification output does not silently enter recommendation flow."""
     monkeypatch.setattr(
-        gemini_service,
+        gemini_client,
         "CANDIDATE_MODELS",
         ("gemini-intent-model",),
     )
@@ -821,7 +821,7 @@ def test_invalid_intent_response_raises_instead_of_defaulting(monkeypatch):
 def test_intent_cannot_claim_followup_without_previous_context(monkeypatch):
     """A model cannot trigger context-based extraction without prior context."""
     monkeypatch.setattr(
-        gemini_service,
+        gemini_client,
         "CANDIDATE_MODELS",
         ("gemini-intent-model",),
     )
@@ -848,7 +848,7 @@ def test_preference_extraction_rejects_missing_fields_invalid_currency_and_budge
 ):
     """Invalid or incomplete model output is reported instead of defaulted."""
     monkeypatch.setattr(
-        gemini_service,
+        gemini_client,
         "CANDIDATE_MODELS",
         ("gemini-preference-model",),
     )
@@ -957,7 +957,7 @@ def test_minimum_maximum_and_target_prices_are_separate_and_optional():
 def test_unstated_preferences_remain_empty_or_none(monkeypatch):
     """Unstated budget, currency, and preferences are not filled in."""
     monkeypatch.setattr(
-        gemini_service,
+        gemini_client,
         "CANDIDATE_MODELS",
         ("gemini-preference-model",),
     )
@@ -992,7 +992,7 @@ def test_unstated_preferences_remain_empty_or_none(monkeypatch):
 def test_explanation_uses_only_selected_games_and_returns_model_id(monkeypatch):
     """JSON explanations are validated and reduced to selected-game prose."""
     monkeypatch.setattr(
-        gemini_service,
+        gemini_client,
         "CANDIDATE_MODELS",
         ("gemini-explanation-model",),
     )
@@ -1059,7 +1059,7 @@ def test_explanation_uses_only_selected_games_and_returns_model_id(monkeypatch):
 def test_explanation_does_not_repeat_name_when_body_starts_with_it(monkeypatch):
     """A model-supplied title prefix is not duplicated by our game label."""
     monkeypatch.setattr(
-        gemini_service,
+        gemini_explanations,
         "generate_with_fallback",
         lambda *_args, **_kwargs: (
             SimpleNamespace(
@@ -1098,7 +1098,7 @@ def test_explanation_does_not_repeat_name_when_body_starts_with_it(monkeypatch):
 def test_explanation_rejects_output_not_tied_to_a_selected_game(monkeypatch):
     """An explanation for an unknown App ID is never displayed."""
     monkeypatch.setattr(
-        gemini_service,
+        gemini_client,
         "CANDIDATE_MODELS",
         ("gemini-explanation-model",),
     )
@@ -1134,7 +1134,7 @@ def test_explanation_rejects_output_not_tied_to_a_selected_game(monkeypatch):
 def test_explanation_rejects_invalid_structured_output(monkeypatch):
     """Malformed explanation JSON is not passed through to the Streamlit UI."""
     monkeypatch.setattr(
-        gemini_service,
+        gemini_client,
         "CANDIDATE_MODELS",
         ("gemini-explanation-model",),
     )

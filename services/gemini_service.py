@@ -75,6 +75,10 @@ _PRICE_RELATION_CONTEXT_PATTERN = re.compile(
     re.IGNORECASE,
 )
 _RAW_AMOUNT_PATTERN = re.compile(r"(?<![\w])\d+(?:[,.]\d+)*(?![\w])")
+_NEGATIVE_COMPACT_PRICE_PATTERN = re.compile(
+    rf"(?<![\w])-\s*\d+(?:[,.]\d+)*\s*(?:{_CURRENCY_TOKEN})(?!\w)",
+    re.IGNORECASE,
+)
 _VALID_AMOUNT_PATTERN = re.compile(
     r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?"
 )
@@ -607,6 +611,16 @@ def _as_price(value: str) -> float:
 
 def _validate_price_number_format(user_input: str) -> None:
     """Reject malformed grouped or decimal amounts near explicit price wording."""
+    for match in _NEGATIVE_COMPACT_PRICE_PATTERN.finditer(user_input):
+        context = user_input[max(0, match.start() - 32):match.end() + 32]
+        if (
+            _PRICE_CONTEXT_PATTERN.search(context)
+            or _PRICE_RELATION_CONTEXT_PATTERN.search(context)
+        ):
+            raise PreferenceExtractionError(
+                "Price amounts cannot be negative."
+            )
+
     range_second_amounts = {
         match.start("amount_2")
         for match in _PRICE_RANGE_PATTERN.finditer(user_input)

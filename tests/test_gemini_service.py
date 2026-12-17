@@ -489,6 +489,7 @@ def test_malformed_price_number_format_is_rejected(monkeypatch, user_text):
     ("user_text", "error_message"),
     [
         ("Under SGD -20.", "cannot be negative"),
+        ("give me a game that is below -100sgd", "cannot be negative"),
         (f"Under SGD {'9' * 400}.", "finite number"),
     ],
 )
